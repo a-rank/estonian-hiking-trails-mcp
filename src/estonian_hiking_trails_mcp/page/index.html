@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Loops</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M9 24C2 19 6 8 15 7s16 6 11 13-10 8-17 4Z' fill='none' stroke='%231f6f43' stroke-width='4'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="leaflet.css">
+<link rel="stylesheet" href="page.css">
+</head>
+<body>
+<nav id="list" aria-label="Loops">
+  <header>
+    <h1 id="title">Loops</h1>
+    <div id="sets" role="group" aria-label="Which set"></div>
+    <div id="done"><i></i></div>
+    <p id="count" role="status"></p>
+    <input id="find" type="search" placeholder="Number, place or word" aria-label="Find a loop" autocomplete="off">
+    <div id="which" class="chips" role="group" aria-label="Which loops"></div>
+    <div id="length" class="chips" role="group" aria-label="Length"></div>
+  </header>
+  <div id="rows"></div>
+</nav>
+<main>
+  <div id="map"></div>
+  <div id="base" class="over" role="group" aria-label="Background"></div>
+  <div id="show" class="over">
+    <label id="others"><input type="checkbox"> All loops</label>
+    <label id="bare" title="See the ground under the line (H)" hidden><input type="checkbox"> Hide the line</label>
+  </div>
+  <div id="legend" class="over"></div>
+</main>
+<aside id="loop" aria-label="The loop"></aside>
+<div id="news" role="status" hidden>There are new loops. <button>Show them</button></div>
+<div id="alarm" role="alert" hidden></div>
+<script src="leaflet.js"></script>
+<script src="page.js"></script>
+</body>
+</html>

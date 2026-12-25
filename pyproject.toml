@@ -1,0 +1,37 @@
+[project]
+name = "estonian-hiking-trails-mcp"
+version = "0.1.0"
+description = "MCP server that plots new hiking routes in Lahemaa from the open data of Maa- ja Ruumiamet"
+requires-python = ">=3.12"
+dependencies = [
+    "mcp>=2.4.0,<3",
+    "numpy>=2.5.5",
+    "pillow>=13.0.0",
+    "pyproj>=3.8.0",
+    "scipy>=1.18.1",
+    "shapely>=2.2.0",
+]
+
+[project.scripts]
+estonian-hiking-trails-mcp = "estonian_hiking_trails_mcp.server:main"
+
+[build-system]
+requires = ["uv_build>=0.12.11,<0.13.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "live: asks the real map services",
+    "slow: searches on the real map, or makes a whole page; left out by --quick",
+    "connects: needs programs that talk to each other on this computer; skipped where a sandbox forbids that",
+]
+addopts = "-m 'not live'"
+
+[tool.ruff]
+line-length = 120

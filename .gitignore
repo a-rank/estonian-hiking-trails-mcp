@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+/dist/
+
+# For the owner alone: the downloaded map, their own GPS tracks, what they say of the loops, what they know better, saved routes
+/data/
+/routes/
+/owner.json
+*.gpx
+*.kml
+*.pickle

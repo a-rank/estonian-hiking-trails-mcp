@@ -1,0 +1,637 @@
+"""Checks a route against the local copy of the map: may one walk there on that day, on what, and what is uncertain.
+
+Everything is measured from the line alone, not from what the planner knew, so a GPX file made elsewhere gets the same
+check, and the planner's own mistakes would show.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import re
+import xml.etree.ElementTree as ET
+from collections import defaultdict
+from dataclasses import replace
+from pathlib import Path
+
+import numpy as np
+import shapely
+from shapely import STRtree
+from shapely.geometry import LineString, Point
+
+from . import coords, tracks
+from . import park as parks
+from .park import WAY_NAMES, Park
+from .routes import SAME_DITCH, NoRoute, Route, meets_itself, walked_again
+
+SOFT_NAMES = tuple(w for w, soft in zip(WAY_NAMES, parks.SOFT) if soft)
+STEP = 10  # metres between the points where the ground is looked up
+NOT_IN_DATA = (
+    "Fences, private-road, no-entry and no-parking signs, fallen trees, fresh logging, and how wet the ground is on "
+    "the day. Nobody has tried out this route as a whole: it is put together from maps, and from the owner's own tracks "
+    "where the check says so."
+)
+APART = 200  # metres: a GPX track with a longer gap between its parts is no single walk
+
+
+TO_START, FROM_END = (
+    "Way to the start from ",
+    "Way from the end to ",
+)  # how a GPX file names the ways that are no part of a route
+
+
+def _one_walk(parts: list[list[tuple[float, float]]], file: Path) -> tuple[LineString | None, str]:
+    """The parts of a GPX track as one line, and a remark about it. A receiver begins a new part after a pause: the line goes
+    straight on over a short gap, and the remark tells where; nobody walked over a long one."""
+    lines, jumps, at = [], [], 0.0
+    for points in parts:
+        lat, lon = np.array(points, dtype=float).T
+        if not ((np.abs(lat - 58.5) < 2.5) & (np.abs(lon - 25) < 5)).all():
+            raise NoRoute(f"{file} has points outside Estonia, or that are no coordinates.")
+        xy = np.c_[coords.x_y(lat, lon)]
+        if lines and (gap := float(np.hypot(*(xy[0] - lines[-1][-1])))) > 1:
+            jumps.append((at, gap))
+            at += gap
+        lines.append(xy)
+        at += float(np.hypot(*np.diff(xy, axis=0).T).sum())
+    if jumps and (widest := max(gap for _, gap in jumps)) > APART:
+        raise NoRoute(
+            f"A track in {file} has {len(lines)} parts, up to {widest / 1000:.1f} km from each other. Save the part that you "
+            "want to check as a file of its own."
+        )
+    xy = np.concatenate(lines) if lines else np.empty((0, 2))
+    if at - sum(gap for _, gap in jumps) < 50:
+        return None, ""
+    told = ", ".join(f"{_km(m)} ({gap:.0f} m)" for m, gap in jumps if gap > 15)
+    return LineString(xy), f"km {told}: the recording has a gap; a straight line was checked there" if told else ""
+
+
+def from_gpx(path: str) -> Route:
+    """The longest track or route of a GPX file. In a file that this server made, with the ways to its start and from its end."""
+    file = Path(path).expanduser()
+    try:
+        tree = ET.fromstring(file.read_bytes())
+    except (OSError, ET.ParseError, LookupError, ValueError) as e:  # a LookupError is an unknown encoding
+        raise NoRoute(f"Can't read {file}: {e if isinstance(e, OSError) else 'it is no GPX file'}.") from None
+    local = lambda e: e.tag.rsplit("}", 1)[-1]  # noqa: E731
+    lines, ways = [], {}
+    for group in (e for e in tree if local(e) in ("trk", "rte")):
+        parts = [e for e in group if local(e) == "trkseg"] if local(group) == "trk" else [group]
+        try:
+            points = [
+                [(float(p.get("lat")), float(p.get("lon"))) for p in part if local(p) in ("trkpt", "rtept")]
+                for part in parts
+            ]
+        except (TypeError, ValueError):
+            raise NoRoute(f"{file} has a point without coordinates.") from None
+        name = next((c.text for c in group if local(c) == "name" and c.text), file.stem).strip()
+        points = [some for some in points if len(some) > 1]  # a part of one point is no walk
+        if points and (start := next((v for v in (TO_START, FROM_END) if name.startswith(v)), None)):
+            xy = np.c_[coords.x_y(*np.array(points[0]).T)]
+            metres = round(float(np.hypot(*np.diff(xy, axis=0).T).sum()))
+            ways[start] = {
+                "place": name.removeprefix(start),
+                "metres": metres,
+                "points": [tuple(v) for v in xy.tolist()],
+            }
+        else:
+            line, remark = _one_walk(points, file)
+            if line:
+                lines.append(Route(file.stem, name, [], line, remark=remark))
+    if not lines:
+        raise NoRoute(f"{file} has no track or route of 50 m or more.")
+    best = max(lines, key=lambda r: r.line.length)
+    rest = [f"{r.name} ({r.line.length / 1000:.1f} km)" for r in lines if r is not best]
+    more = f"the file has more tracks, which were not checked: {', '.join(rest[:5])}" if rest else ""
+    remark = "; ".join(v for v in (best.remark, more) if v)
+    return replace(best, access=ways.get(TO_START), leave=ways.get(FROM_END), remark=remark)
+
+
+WINTER = ("12", "01", "02", "03")
+
+
+def _km(metres: float) -> float:
+    return round(metres / 1000, 2)
+
+
+def _stretches(labels: list, line: LineString) -> list[tuple[float, float, object]]:
+    """Runs of equal labels along the line: (from km, to km, label)."""
+    out, begin = [], 0
+    for i in range(1, len(labels) + 1):
+        if i == len(labels) or labels[i] != labels[begin]:
+            out.append((_km(begin * STEP), _km(min(i * STEP, line.length)), labels[begin]))
+            begin = i
+    return out
+
+
+def ground(park: Park, line: LineString) -> tuple[np.ndarray, np.ndarray]:
+    """The way under each point of the line: its edge number, or -1 where no way is mapped within 15 m.
+
+    Where ways meet, the one counts that the line follows to both sides, and of two that are about as near the one to walk on.
+    """
+    at = np.arange(STEP / 2, line.length, STEP) if line.length > STEP / 2 else np.array([line.length / 2])
+    points = shapely.line_interpolate_point(line, at)
+    net, edges = park.network, np.full(len(points), -1)
+    i, e = net.index.query_nearest(points, max_distance=15, all_matches=False)
+    edges[i] = e
+    i, e = net.index.query(points, predicate="dwithin", distance=1.0)
+    aside = [shapely.line_interpolate_point(line, np.clip(at[i] + d, 0, line.length)) for d in (-4, 4)]
+    order = np.lexsort((sum(shapely.distance(p, net.lines[e]) for p in aside) + 0.5 * ~net.good[e], i))
+    i, best = np.unique(i[order], return_index=True)
+    edges[i] = e[order][best]
+    return points, edges
+
+
+def climb(line: LineString) -> dict:
+    """Heights along the line. The sum of small bumps depends on the smoothing, so the climb is a rough figure."""
+    p = shapely.get_coordinates(shapely.line_interpolate_point(line, np.arange(0, line.length, 20)))
+    z = parks.heights(p[:, 0], p[:, 1])
+    smooth = np.convolve(np.pad(z, 2, "edge"), np.ones(5) / 5, "valid")
+    steps = np.diff(smooth)
+    return {
+        "climb_m": round(float(steps[steps > 0].sum())),
+        "lowest_m": round(float(z.min())),
+        "highest_m": round(float(z.max())),
+    }
+
+
+def _steep(line: LineString) -> list[str]:
+    """Where it goes steeply up or down: the steepest 20 m of each such place."""
+    at = np.arange(0, line.length - 20, 5.0)
+    a, b = (parks.heights(*shapely.get_coordinates(shapely.line_interpolate_point(line, s)).T) for s in (at, at + 20))
+    slope, found = (b - a) / 20, []
+    for i in np.argsort(-np.abs(slope), kind="stable"):
+        if abs(slope[i]) <= parks.STEEP:
+            break
+        if all(abs(at[i] - other) > 60 for other, _ in found):
+            found.append((at[i], slope[i]))
+    return [f"km {_km(m + 10)}: steep, {abs(s):.0%} {'up' if s > 0 else 'down'} over 20 m" for m, s in sorted(found)]
+
+
+def _streams(park: Park, line: LineString) -> tuple[int, list[tuple[float, str, Point]]]:
+    """How often it crosses a stream, and where it does so with no bridge, footbridge or culvert within 12 m on any map: metres,
+    what it is, the place. A road bridges the streams that it crosses itself, but not one that it only runs beside."""
+    net, (pieces, begin) = park.network, coords.legs(line)
+    spots = []
+    for a, b in zip(*park.streams.index.query(pieces, predicate="intersects")):
+        for part in shapely.get_parts(pieces[a].intersection(park.streams.shapes[b])):
+            p = shapely.point_on_surface(part)
+            spots.append((float(begin[a] + pieces[a].project(p)), int(b), p))
+    found, seen, last = [], 0, {}
+    spots.sort(key=lambda v: v[0])
+    places, which = np.array([p for *_, p in spots], dtype=object), np.array([i for _, i, _ in spots], dtype=int)
+    bridged = parks.bridged(park.streams, park.crossings, places, which)
+    for (at, i, p), bridge in zip(spots, bridged):
+        if at - last.get(i, -9) < 1:  # a corner of the line lies on the stream
+            continue
+        last[i] = at
+        seen += 1
+        roads = net.index.query(p, predicate="dwithin", distance=12)
+        roads = net.lines[roads[~parks.SOFT[net.way[roads]]]]
+        over = (
+            shapely.distance(p, shapely.intersection(roads, park.streams.shapes[i])) <= 12
+        )  # nan where they don't meet
+        if not over.any() and not bridge:
+            kind, width = park.streams.values[i]
+            words = f"{kind}, { {1: '1-2 m', 2: '2-4 m', 4: '4-6 m', 6: '6-8 m'}.get(width, 'over 8 m') } wide"
+            if found and at - found[-1][0] <= SAME_DITCH and words == found[-1][1]:
+                seen -= 1  # where ditches meet, one jump gets over all
+            else:
+                found.append((at, words, p))
+    return seen, found
+
+
+def _bare(line: LineString, at: float, metres: float, covers: list[tuple[STRtree, float]]) -> float:
+    """How many metres of a stretch lie further from all of some shapes than a distance that is given with each of them."""
+    spots = shapely.line_interpolate_point(line, np.arange(at + 1, at + metres, 2))
+    free = np.ones(len(spots), bool)
+    for shapes, within in covers:
+        free[shapes.query(spots, predicate="dwithin", distance=within)[0]] = False
+    return 2.0 * int(free.sum())
+
+
+def _in_water(park: Park, line: LineString, told: list[float]) -> list[tuple[float, str]]:
+    """Where a line runs in a river, a lake or a quagmire, as the map draws it, with no bridge or road over that stretch;
+    `told` are the crossings that are listed anyway."""
+    out, net = [], park.network
+    e = net.index.query(line, predicate="dwithin", distance=5)
+    hard = STRtree(net.lines[e[~parks.SOFT[net.way[e]]]])
+    near = park.crossings.shapes[park.crossings.index.query(line, predicate="dwithin", distance=12)]
+    bridges = STRtree(near[parks.leads_over(near, park.water.index)])
+    for at, metres, name in park.water.along(line):
+        wet = _bare(line, at, metres, [(bridges, 12), (hard, 3)])
+        if wet > 3 and not (metres < 45 and any(at - 15 < t < at + metres + 15 for t in told)):
+            out.append((at, f"{wet:.0f} m lie in the water on the map ({name}): keep to the bank"))
+    return out
+
+
+def _over_fields(park: Park, line: LineString) -> list[tuple[float, str]]:
+    """Where a line leads over a field with no road or path of the official map."""
+    net = park.network
+    e = net.index.query(line, predicate="dwithin", distance=5)
+    ways = STRtree(net.lines[e[net.official[e]]])
+    stretches = [(at, _bare(line, at, metres, [(ways, 4)])) for at, metres, _ in park.fields.along(line)]
+    return [(at, f"{m:.0f} m over a field, with no road or path on the official map") for at, m in stretches if m > 10]
+
+
+def _roads(park: Park, line: LineString, loop: bool) -> tuple[list[str], list[str]]:
+    """The roads that it crosses or walks along, or begins and ends at: the major ones of asphalt, and the others."""
+    net, (pieces, begin) = park.network, coords.legs(line)
+    i, e = net.index.query(pieces, predicate="dwithin", distance=0.2)  # a saved route is rounded to 0.1 m
+    hard = parks.ROADS[net.way[e]] | net.gravelled[e]
+    i, e = i[hard], e[hard]
+    parts, which = shapely.get_parts(
+        shapely.intersection(pieces[i], shapely.buffer(net.lines[e], 0.25)), return_index=True
+    )
+    ends = [begin[i[which]] + shapely.line_locate_point(pieces[i[which]], shapely.get_point(parts, k)) for k in (0, -1)]
+    size = np.where(parks.ROADS[net.way], net.way, -1)
+    kind = lambda k: "gravel road by OpenStreetMap" if net.gravelled[k] else WAY_NAMES[net.way[k]]  # noqa: E731
+    name = lambda k: f"{kind(k)} {net.road[k]}".strip()  # noqa: E731
+    meets = sorted(zip(np.minimum(*ends).tolist(), np.maximum(*ends).tolist(), e[which].tolist()))
+
+    def told(major: bool, taken: list) -> list[tuple]:
+        """From, to, the road: one entry for each time that one walks along a road, and one for each junction, with its largest
+        road. A small road at a crossing with a major one is left out."""
+        mine: dict[str, list[list]] = defaultdict(list)
+        for a, b, k in (v for v in meets if parks.MAJOR[net.way[v[2]]] == major):
+            runs = mine[name(k)]
+            if runs and a - runs[-1][1] <= 20:
+                runs[-1][1] = max(runs[-1][1], b)
+            else:
+                runs.append([a, b, k])
+        runs = [run for some in mine.values() for run in some]
+        along = [run for run in runs if run[1] - run[0] >= 30]
+        out: list[list] = []
+        for a, b, k in sorted(run for run in runs if run[1] - run[0] < 30):
+            if any(c - 20 < b and a < d + 20 for c, d, _ in (*along, *taken)):
+                continue
+            if out and a - out[-1][1] <= 20:
+                out[-1] = [out[-1][0], max(out[-1][1], b), max(out[-1][2], k, key=lambda n: size[n])]
+            else:
+                out.append([a, b, k])
+        if loop and len(out) > 1 and out[0][0] + line.length - out[-1][1] <= 20:  # the start is the end
+            last = out.pop()
+            out[0][2] = max(out[0][2], last[2], key=lambda n: size[n])
+        return sorted([*along, *out])
+
+    def words(a: float, b: float, k: int) -> str:
+        return f"km {_km((a + b) / 2)} {name(k)}" if b - a < 30 else f"km {_km(a)} to {_km(b)} along {name(k)}"
+
+    major = told(True, [])
+    return [words(*v) for v in major], [words(*v) for v in told(False, major)]
+
+
+def _own_path(line: LineString) -> str:
+    """Whether a route crosses or repeats its own path, and where."""
+    again = [
+        f"km {_km(a)} meets km {_km(b)}"
+        if not metres
+        else f"km {_km(a)} to {_km(a + metres)} is walked again about km {_km(b)}"
+        for a, b, metres in meets_itself(line)
+    ]
+    return "no" if not again else "; ".join(again[:6]) + (f"; and {len(again) - 6} more" if len(again) > 6 else "")
+
+
+def _closed(park: Park, line: LineString, day: dt.date | None, points: np.ndarray, ways: list) -> list[dict]:
+    """The ban zones that a line runs through: how far, where, and how much of it off the roads, where the ban counts."""
+    inside: dict[int, list] = defaultdict(list)
+    for i, at, metres in coords.passes(line, np.array([z.shape for z in park.zones])):
+        inside[i].append((at, metres))
+    out = []
+    for i, zone in enumerate(park.zones):
+        if (metres := sum(m for _, m in inside[i])) <= 1:
+            continue
+        within = shapely.covered_by(points, zone.shape)
+        off = (None, "path", "own track", "forest ride", *parks.WILD)  # None: no way is mapped there at all
+        out.append(
+            {
+                "zone": zone.name,
+                "closed": zone.season,
+                "metres_inside": round(metres),
+                "metres_off_the_roads": STEP * sum(w in off for w, on in zip(ways, within) if on),
+                "from_km": [_km(at) for at, _ in inside[i]],
+                "wording": zone.wording,
+                **({"closed_that_day": zone.closed_on(day)} if day else {}),
+            }
+        )
+    return out
+
+
+DANGER = ("no bridge", "in the water", "through a yard", "over a field")  # what a choice between routes has to know
+SMALL = "1-2 m wide"  # a ditch that one steps over
+
+
+def _on_the_way(park: Park, way: dict, day: dt.date | None, name: str) -> dict:
+    """The way between a route and a stop or the car, put through the same check as the route itself."""
+    full = check(park, Route("", name, [], LineString(way["points"])), day)
+    keep = ("major_asphalt_roads_crossed", "closed_zones_on_the_route", "closed_zones_at_its_edge", "ground")
+    return {"place": way["place"], "metres": way["metres"], **{k: full[k] for k in (*keep, "look_at_on_site")}}
+
+
+def _parking(park: Park, spot: tuple[float, float]) -> tuple[str, list[str]]:
+    """Where the car stands, in words, and what to look at there."""
+    net, here = park.network, Point(spot)
+    roads = np.flatnonzero(net.open & parks.ROADS[net.way])
+    gaps = shapely.distance(net.lines[roads], here)
+    e = min(roads[gaps <= gaps.min() + 1], key=lambda e: net.way[e])  # at a junction the smaller road
+    road = f"{WAY_NAMES[net.way[e]]} {net.road[e]}".strip()
+    look = []
+    if any(park.parcels.values[i][0] == "private" for i in park.parcels.index.query(here, predicate="intersects")):
+        look.append("the car: it stands on private land, where it needs the owner's permission")
+    if WAY_NAMES[net.way[e]] == "main road":
+        look.append("the car: this is a main road, so leave it well off the carriageway")
+    return f"{coords.text(*spot)}, on a {road}", look
+
+
+def _with_no_path(ways: list, days: list[str], line: LineString) -> list[str]:
+    """Where the line follows land and not a path of a map, and where only a track of the owner shows the way."""
+    out = []
+    for kind, words in (
+        ("no path", "no path, straight on to the next way"),
+        ("ditch bank", "no path on the map, along the bank of a ditch"),
+        ("river bank", "no path on the map, along the bank of a river or stream; it may be wet or overgrown"),
+        ("ridge", "no path on the map, along a ridge or the edge of a terrace"),
+        ("power line", "no path on the map, along the open strip under a power line"),
+        ("beach", "no path on the map, along a sandy beach; high water may cover it"),
+        ("shore", "no path on the map, along the sea shore, over stones or wet meadow; high water may cover it"),
+    ):
+        some = [f"{a} to {b}" for a, b, on in _stretches([w == kind for w in ways], line) if on and b - a >= 0.03]
+        if some:
+            out.append(f"km {', '.join(some)}: {words}")
+    for day in sorted(set(days) - {""}):
+        some = [f"{a} to {b}" for a, b, on in _stretches([d == day for d in days], line) if on and b - a >= 0.05]
+        frost = "; that was in winter, and without frost a bog or a ditch may stop you" if day[5:7] in WINTER else ""
+        when = "in a track of yours that has no date" if day == tracks.UNDATED else f"in your own track of {day}"
+        if some:
+            out.append(f"km {', '.join(some)}: on no map, but {when}{frost}")
+    return out
+
+
+def check(park: Park, route: Route, day: dt.date | None) -> dict:
+    """Everything the map data can say about a route. The user decides about closed zones, so they are told in full."""
+    line, net = route.line, park.network
+    points, edges = ground(park, line)
+    ways = [WAY_NAMES[net.way[e]] if e >= 0 else None for e in edges]
+    way_at = lambda metres: ways[min(int(metres // STEP), len(ways) - 1)]  # noqa: E731
+    share = lambda flags: round(float(np.mean(flags)), 2)  # noqa: E731
+
+    closed, beside = _closed(park, line, day, points, ways), []
+    for zone in park.zones:
+        if zone.name in {z["zone"] for z in closed} or (gap := line.distance(zone.shape)) >= 100:
+            continue
+        near = shapely.shortest_line(line, zone.shape).coords[0]
+        along = STEP * int(shapely.dwithin(points, zone.shape, 15).sum())
+        fact = {"zone": zone.name, "closed": zone.season, "metres_away": round(gap)}
+        fact |= {"km": _km(line.project(Point(near))), "metres_along": along}
+        beside.append(fact | ({"closed_that_day": zone.closed_on(day)} if day else {}))
+    there = {
+        name.replace(" ", "_"): _on_the_way(park, way, day, name)
+        for way, name in ((route.access, "the way to the start"), (route.leave, "the way from the end"))
+        if way
+    }
+
+    land, private = defaultdict(float), set()
+    for _, metres, (owner, number) in park.parcels.along(line):
+        land[owner] += metres
+        if owner == "private" and metres > 5:
+            private.add(number)
+    yards = [
+        f"{_km(at)} ({metres:.0f} m)"
+        for at, metres, _ in park.yards.along(line)
+        if metres > 5 and way_at(at + metres / 2) not in ("public road", "main road")
+    ]
+    crossed, open_streams = _streams(park, line)
+    wet = [
+        (at, metres) for at, metres, _ in park.wetlands.along(line) if way_at(at + metres / 2) in (*SOFT_NAMES, None)
+    ]
+    outside = lambda e, w: (  # noqa: E731
+        "no way mapped"
+        if e < 0
+        else f"{w}, hard in OpenStreetMap"
+        if net.gravelled[e]
+        else f"{w} outside the forest"
+        if w in SOFT_NAMES
+        else f"{w} {net.road[e]}".strip()
+    )
+    other = [
+        {"from_km": a, "to_km": b, "ground": label}
+        for a, b, label in _stretches(
+            [None if e >= 0 and net.good[e] else outside(e, w) for e, w in zip(edges, ways)], line
+        )
+        if label
+    ]
+    unmapped = [
+        {"from_km": a, "to_km": b}
+        for a, b, none in _stretches([w is None for w in ways], line)
+        if none and b - a >= 0.03
+    ]
+    doubt = [e >= 0 and net.sure[e] == 0 for e in edges]
+    been = (
+        tracks.follow(np.array([line], dtype=object), park.walks.shapes, tracks.BESIDE)[2] >= 0
+    )  # by the tracks themselves
+    broken = [e >= 0 and net.broken[e] for e in edges]
+    beyond = line.difference(park.covered).length
+    sights, camps = _beside(park, line)
+
+    look = [f"{route.remark}"] if route.remark else []
+    look += [f"km {_km(at)}: {s}, no bridge or culvert mapped ({coords.text(p.x, p.y)})" for at, s, p in open_streams]
+    look += [f"km {u['from_km']} to {u['to_km']}: no way is mapped here" for u in unmapped]
+    look += [
+        f"km {a} to {b}: no way is mapped here; the clearing goes on straight ahead, {(b - a) * 1000:.0f} m further"
+        for a, b, off in _stretches(broken, line)
+        if off
+    ]
+    look += _with_no_path(ways, [net.walked[e] if e >= 0 and net.own[e] else "" for e in edges], line)
+    alone = [
+        f"{a} to {b}"
+        for a, b, none in _stretches([d and not b for d, b in zip(doubt, broken)], line)
+        if none and b - a >= 0.05
+    ]
+    if alone:
+        look.append(
+            f"km {', '.join(alone)}: only one map shows a way here, the other and the trees do not; look at the backgrounds "
+            "relief and trees"
+        )
+    rides = [
+        f"{a} to {b}" for a, b, ride in _stretches([w == "forest ride" for w in ways], line) if ride and b - a > 0.05
+    ]
+    if rides:
+        look.append(f"km {', '.join(rides)}: along forest rides, cleared lines that may be overgrown or wet")
+    perhaps = [
+        f"{a} to {b}"
+        for a, b, on in _stretches([e >= 0 and net.good[e] and net.graded[e] >= 0.5 for e in edges], line)
+        if on and b - a >= 0.05
+    ]
+    if perhaps:
+        look.append(
+            f"km {', '.join(perhaps)}: earth in the official map, but a good track in OpenStreetMap: perhaps gravel"
+        )
+    look += _steep(line)
+    look += [f"km {_km(at)}: {metres:.0f} m in a wetland" for at, metres in wet if metres > 20]
+    look += [f"km {_km(at)}: {words}" for at, words in _in_water(park, line, [at for at, *_ in open_streams])]
+    look += [f"km {_km(at)}: {words}" for at, words in _over_fields(park, line)]
+    if yards:
+        look.append(
+            f"km {', '.join(yards)}: through a yard; if the road there is private, it is closed unless the owner agrees"
+        )
+    look += [
+        f"km {_km(line.project(shapely.centroid(park.barriers.shapes[i])))}: a barrier for vehicles"
+        for i in park.barriers.index.query(line, predicate="dwithin", distance=5)
+    ]
+    look += [
+        f"km {z['km']}: the edge of {z['zone']} is {z['metres_away']} m away, closed off the road {z['closed']}; "
+        "stay on the way"
+        for z in beside
+    ]
+    major, others = _roads(park, line, route.is_loop)
+    stands, about_car = _parking(park, route.car) if route.car else ("", [])
+    look += about_car
+    if beyond > 1:
+        look.append(f"{_km(beyond)} km lie more than {parks.MARGIN} m outside the park: nothing was checked there")
+
+    length = line.length
+    height = climb(line)
+    return {
+        "route": route.id,
+        "name": route.name,
+        "km": round(length / 1000, 1),
+        "loop": route.is_loop,
+        "crosses_itself": _own_path(line),
+        "major_asphalt_roads_crossed": major or "none",
+        "other_roads_crossed": others or "none",
+        "walking_hours": round(length / 4500 + height["climb_m"] / 600, 1),
+        **({"parking": stands} if stands else {}),
+        "start": coords.text(*line.coords[0]),
+        "start_place": _arrive(park, line.coords[0], route.access, bool(stands), route.is_loop),
+        "end": coords.text(*line.coords[-1]),
+        "end_place": "back at the start" if route.is_loop else _arrive(park, line.coords[-1], route.leave),
+        "date": day.isoformat() if day else "any day of the year",
+        "closed_zones_on_the_route": closed,
+        "closed_zones_at_its_edge": [z for z in beside if z["metres_along"]],
+        "ground": {w: share([v == w for v in ways]) for w in WAY_NAMES if w in ways}
+        | ({"no way mapped": share([v is None for v in ways])} if None in ways else {}),
+        "along_ridges": share([net.high[e] if e >= 0 else 0 for e in edges]),
+        "km_off_forest_ways": round(sum(o["to_km"] - o["from_km"] for o in other), 2),
+        "off_forest_ways": other,
+        "km_unconfirmed": round(sum(doubt) * STEP / 1000, 2)
+        if park.complete
+        else "not compared with a second source yet",
+        "on_marked_trails": share([e >= 0 and net.marked[e] > 0.5 for e in edges]),
+        **({"walked_before": share(been)} if len(park.walks.shapes) else {}),
+        "walked_twice": round(walked_again(line), 2),
+        **height,
+        "forest": round(float(park.woods.share(np.array([line]))[0]), 2),
+        "land_km": {k: round(v / 1000, 1) for k, v in sorted(land.items(), key=lambda v: -v[1])},
+        "private_parcels": len(private),
+        "streams": "none crossed"
+        if not crossed
+        else f"{crossed} crossed, "
+        + (
+            f"{len(open_streams)} of them with no bridge or culvert mapped"
+            if open_streams
+            else "each with a bridge, a culvert or a road over it"
+        ),
+        "sights": sights,
+        "camp_sites_within_500_m": camps,
+        "look_at_on_site": look,
+        **there,
+        "not_in_data": NOT_IN_DATA,
+        "data_date": park.date,
+    }
+
+
+def _arrive(park: Park, spot: tuple[float, float], way: dict | None, car: bool = False, loop: bool = False) -> str:
+    """How one gets to an end of the route, so that an agent need not look it up."""
+    if car and not way:
+        return "right at the car"
+    gap, kind, name = min(
+        (np.hypot(p.x - spot[0], p.y - spot[1]), p.kind, p.name)
+        for p in park.places
+        if p.kind == "bus stop" or p.kind == "car park" and car
+    )
+    if gap <= 100 and not car:
+        return f"at {kind} {name}".replace("car park car park", "a car park")
+    if way:
+        return (
+            f"{way['metres']} m on foot from {way['place']}".replace("car park car park", "a car park")
+            + (f", {way['off_forest_ways']} m of it on other ground" if "off_forest_ways" in way else "")
+            + (", and the same way back" if loop else "")
+        )
+    net = park.network
+    roads = np.flatnonzero(net.open & parks.ROADS[net.way])
+    gaps = shapely.distance(net.lines[roads], Point(spot))
+    e = roads[np.argmin(gaps)]
+    road = f"{WAY_NAMES[net.way[e]]} {net.road[e]}".strip()
+    return f"{gaps.min():.0f} m from a {road}; the nearest {kind} is {name}, {gap:.0f} m away, both in a straight line"
+
+
+def _beside(park: Park, line: LineString) -> tuple[list[dict], list[dict]]:
+    spots = [p for p in park.places if p.kind in ("sight", "camp site")]
+    gaps = shapely.distance(shapely.points([(p.x, p.y) for p in spots]), line)
+    describe = lambda p, gap: {
+        "km": _km(line.project(Point(p.x, p.y))),
+        "name": p.name,
+        "what": p.what,  # noqa: E731
+        "metres_away": round(float(gap)),
+        "at": coords.text(p.x, p.y),
+    }
+    sights = [describe(p, g) for p, g in zip(spots, gaps) if p.kind == "sight" and g <= 80]
+    camps = [describe(p, g) for p, g in zip(spots, gaps) if p.kind == "camp site" and g <= 500]
+    return sorted(sights, key=lambda v: v["km"]), sorted(camps, key=lambda v: v["km"])
+
+
+def summary(full: dict) -> dict:
+    """The part of a check that helps to choose between routes."""
+    keep = (
+        "route",
+        "name",
+        "km",
+        "loop",
+        "crosses_itself",
+        "major_asphalt_roads_crossed",
+        "other_roads_crossed",
+        "walking_hours",
+        "parking",
+        "start",
+        "start_place",
+        "ground",
+        "along_ridges",
+        "km_off_forest_ways",
+        "km_unconfirmed",
+        "on_marked_trails",
+        "walked_before",
+        "climb_m",
+        "private_parcels",
+    )
+    out = {k: full[k] for k in keep if k in full}
+    if not full["loop"]:
+        out |= {"end": full["end"], "end_place": full["end_place"]}
+    out["sights"] = list(dict.fromkeys(re.sub(r" \(\d+\)$", "", s["name"]) for s in full["sights"]))[:8]
+    out["closed_zones"] = zones_in_words(full)
+    out["things_to_look_at_on_site"] = len(full["look_at_on_site"])
+    for name, part in ways_there(full):
+        roads = part["major_asphalt_roads_crossed"]
+        told = [
+            *(roads if roads != "none" else []),
+            *(s for s in part["look_at_on_site"] if any(d in s for d in DANGER) and SMALL not in s),
+        ]
+        out[name.replace(" ", "_")] = told or "nothing special"
+    return out
+
+
+def ways_there(full: dict) -> list[tuple[str, dict]]:
+    """The checks of the ways to the start and from the end, each with its name."""
+    return [(k.replace("_", " "), full[k]) for k in ("the_way_to_the_start", "the_way_from_the_end") if k in full]
+
+
+def zones_in_words(full: dict) -> list[str] | str:
+    """The closed zones of a check, one line each, those on the way to the start too; "none" if there are none."""
+    out = []
+    that_day = {True: ", also on that day", False: ", but not on that day", None: ""}
+    season = lambda z: f"{z['zone']}: closed {z['closed']}{that_day[z.get('closed_that_day')]}"  # noqa: E731
+    for name, part in (("the route", full), *ways_there(full)):
+        for z in part["closed_zones_on_the_route"]:
+            out.append(f"{season(z)}; {z['metres_inside']} m of {name}, from km {z['from_km'][0]}")
+        for z in part["closed_zones_at_its_edge"]:
+            along = f"runs along its edge for {z['metres_along']} m at km {z['km']}"
+            out.append(f"{season(z)}; {name} is outside, but {along}")
+    return out or "none"
