@@ -1,6 +1,5 @@
 """The MCP server: seven tools for agents that plan hikes in Lahemaa."""
 
-import contextlib
 import datetime as dt
 import functools
 import io
@@ -20,7 +19,7 @@ from pydantic import Field
 from . import checks, coords, output, places, review, routes, services
 from . import park as parks
 from .park import HOME, NotReady
-from .routes import NoRoute, Route
+from .routes import NoRoute
 
 INSTRUCTIONS = """\
 Plans new hiking routes in Lahemaa National Park, Estonia, on a local copy of the official map data.
@@ -73,7 +72,8 @@ def tool(title: str, writes: bool = False, asks: bool = False):
         @functools.wraps(work)
         def safe(*args, **kwargs):
             try:
-                return work(*args, **kwargs)
+                with parks.in_use():
+                    return work(*args, **kwargs)
             except (NoRoute, NotReady, services.ServiceError) as e:
                 raise ToolError(str(e)) from e
 
@@ -125,9 +125,8 @@ def find_place(
     park = parks.load()
     if near:
         here = places.locate(park, near)
-        some = (
-            places.find(park, name, kind, 10_000) if name else None
-        )  # may be addresses, which are no places of the park
+        # May be addresses, which are no places of the park.
+        some = places.find(park, name, kind, 10_000) if name else None
         found = [
             _place(p, metres_away=gap) for gap, p in places.around(park, here, kind, within_km * 1000, limit, some)
         ]
@@ -176,7 +175,6 @@ def search_routes(
         str,
         Field(description='Only if the user names a start: a bus stop or another place, or "any" for any bus stop'),
     ] = "",
-    end: Annotated[str, Field(description="With `start`: where to end, for a route from A to B. Empty: a loop")] = "",
     date: Day = "",
     avoid_closed_zones: Annotated[
         bool, Field(description="Only if the user wants no closed zones; else they are shown and the user decides")
@@ -237,41 +235,31 @@ def search_routes(
         raise NoRoute("min_km is larger than max_km.")
     if start.strip() and parking.strip():
         raise NoRoute("Give `parking` for a hike by car or `start` for one without a car, not both.")
-    if end.strip() and not start.strip():
-        raise NoRoute("Give `start` too, or leave out `end`.")
-    if routes.plain(end.strip()) == routes.plain(start.strip()):
-        end = ""  # back to the start: a loop
     park, day = parks.load(), _day(date)
-    last, part = places.locate(park, end) if end else None, places.part(park, area)
+    part = places.part(park, area)
     here = places.locate(park, near) if near.strip() else None
     car = bool(parking.strip())
     begin = places.starts(park, start) if start.strip() else places.parking(park, parking)
-    if last and len(begin) == 1 and np.hypot(last.x - begin[0].x, last.y - begin[0].y) < 50:
-        last = None  # the same spot in other words: a loop
     if car and not begin and here:  # a spot near there, not there exactly
         begin = [replace(p, kind="name") for p in places.parking(park, near)]
 
-    def look(low: float, high: float):
-        return routes.search(
-            park,
-            day,
-            begin,
-            last,
-            low,
-            high,
-            max_marked,
-            max_other_km,
-            count,
-            part,
-            car=car,
-            max_doubt=max_unconfirmed,
-            min_soft=min_paths,
-            wild=not mapped_ways_only,
-            near=here,
-            avoid_closed=avoid_closed_zones,
-        )
-
-    found, tried = look(min_km, max_km)
+    found, tried = routes.search(
+        park,
+        day,
+        begin,
+        min_km,
+        max_km,
+        max_marked,
+        max_other_km,
+        count,
+        part,
+        car=car,
+        max_doubt=max_unconfirmed,
+        min_soft=min_paths,
+        wild=not mapped_ways_only,
+        near=here,
+        avoid_closed=avoid_closed_zones,
+    )
     out = {
         "routes": [checks.summary(checks.check(park, r, day)) for r in found],
         "tried": tried,
@@ -280,23 +268,6 @@ def search_routes(
     }
     if not found:
         out["hint"] = "Nothing fits. Change the length, start elsewhere, or relax the limit that dropped the most."
-    if not begin and not here and min_km > 2.5:
-        apart = lambda r, others: all(r.line.distance(o.line) > 500 for o in others)  # noqa: E731
-        spots: list[Route] = []
-        for r in found:
-            spots += [r] if apart(r, spots) else []
-        if len(spots) < count:
-            with contextlib.suppress(NoRoute):
-                out["shorter_loops_in_other_places"] = [
-                    f"{r.id}: {r.name}, {r.line.length / 1000:.1f} km"
-                    + (
-                        ""
-                        if (zones := checks.zones_in_words(checks.check(park, r, day))) == "none"
-                        else f". {'; '.join(zones)}"
-                    )
-                    for r in look(2, min_km)[0]
-                    if apart(r, found)
-                ]
     return out
 
 
@@ -342,10 +313,6 @@ def plot_route(
     return out
 
 
-def _route(park, text: str):
-    return checks.from_gpx(text) if text.lower().endswith(".gpx") else routes.read(text.strip())
-
-
 @tool("Check a route")
 def check_route(
     route: Annotated[str, Field(description="Route id, or the path of a GPX file made elsewhere")],
@@ -356,7 +323,8 @@ def check_route(
     on site; the way from a stop or the car to its start has the same check of its own. Also checks a GPX file from
     elsewhere. Give the user the lists and what is not in the data."""
     park = parks.load()
-    return checks.check(park, _route(park, route), _day(date))
+    made = checks.from_gpx(route) if route.lower().endswith(".gpx") else routes.read(route.strip())
+    return checks.check(park, made, _day(date))
 
 
 @tool("Draw a map", writes=True, asks=True)

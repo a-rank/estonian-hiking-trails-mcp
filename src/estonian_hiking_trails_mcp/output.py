@@ -160,11 +160,14 @@ def _zones(sheet: _Sheet, park: Park, day: dt.date | None, alpha: int = 80) -> N
             sheet.fill(zone.shape, BAN, alpha)
 
 
+def marked(park: Park, area) -> np.ndarray:
+    """The marked trails in an area, piece by piece."""
+    net, i = park.network, park.network.index.query(area, predicate="intersects")
+    return net.lines[i[(net.marked[i] > 0.5) & ~net.own[i] & (net.way[i] != parks.WAY_NAMES.index("forest ride"))]]
+
+
 def _marked(sheet: _Sheet, park: Park, width: int = 3) -> None:
-    net = park.network
-    i = net.index.query(box(*sheet.area))
-    on = (net.marked[i] > 0.5) & ~net.own[i] & (net.way[i] != parks.WAY_NAMES.index("forest ride"))
-    sheet.line(shapely.multilinestrings(net.lines[i[on]]), TRAIL, width)
+    sheet.line(shapely.multilinestrings(marked(park, box(*sheet.area))), TRAIL, width)
 
 
 def _labels(sheet: _Sheet, some: list[Place]) -> None:
@@ -179,7 +182,7 @@ def _labels(sheet: _Sheet, some: list[Place]) -> None:
 
 def draw_route(park: Park, route: Route, background: str, day: dt.date | None) -> Image.Image:
     """The whole route, coloured by what it runs on, with a number at each km. Closed zones red, marked trails orange."""
-    walks = [LineString(way["points"]) for way in (route.access, route.leave) if way]
+    walks = [LineString(route.access["points"])] if route.access else []
     x0, y0, x1, y1 = shapely.total_bounds([route.line, *walks, *([Point(route.car)] if route.car else [])])
     pad = max(300, (1200 - max(x1 - x0, y1 - y0)) / 2)
     area = (x0 - pad, y0 - pad, x1 + pad, y1 + pad)
@@ -190,9 +193,7 @@ def draw_route(park: Park, route: Route, background: str, day: dt.date | None) -
     for walk in walks:
         sheet.line(walk, ROUTE, 2, edge=1)
     sheet.line(route.line, ROUTE, 5, edge=2)
-    _, edges = checks.ground(park, route.line)
-    net = park.network
-    ways = ["" if e < 0 else "hard" if net.surfaced[e] else parks.WAY_NAMES[net.way[e]] for e in edges]
+    ways = checks.drawn(park, route.line)
     for a, b, way in checks._stretches(ways, route.line):
         part = substring(route.line, a * 1000, b * 1000)
         color = GROUND.get(way, (OTHER,))[0]
@@ -346,11 +347,11 @@ def gpx(route: Route, facts: dict) -> str:
     add(meta, "name", route.name), add(meta, "desc", about)
     add(meta, "time", dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ"))
     spots = [(s["at"], s["name"], s["what"]) for s in facts["sights"] + facts["camp_sites_within_500_m"]]
-    ways = {"the way to the start": route.access, "the way from the end": route.leave}
-    parts = [("", route.line, facts)]
-    parts += [(f", on {n}", LineString(ways[n]["points"]), part) for n, part in checks.ways_there(facts)]
-    for where, line, part in parts:
-        spots += _spots(line, part, facts["date"], where)
+    spots += _spots(route.line, facts, facts["date"], "")
+    if way := route.access:
+        spots += _spots(
+            LineString(way["points"]), facts["the_way_to_the_start"], facts["date"], ", on the way to the start"
+        )
     for at, name, words in spots:
         point = add(root, "wpt", lat=at.split(",")[0], lon=at.split(",")[1])
         add(point, "name", name), add(point, "desc", words)
@@ -363,12 +364,11 @@ def gpx(route: Route, facts: dict) -> str:
     segment = add(track, "trkseg")
     for la, lo, z in zip(lat, lon, heights):
         add(add(segment, "trkpt", lat=f"{la:.6f}", lon=f"{lo:.6f}"), "ele", f"{z:.1f}")
-    for way, words in ((route.access, checks.TO_START), (route.leave, checks.FROM_END)):
-        if way:  # a track of its own: it is not part of the route and may lead along a road
-            track = add(root, "trk")
-            add(track, "name", f"{words}{way['place']}")
-            segment = add(track, "trkseg")
-            for la, lo in zip(*coords.lat_lon(*np.array(way["points"]).T)):
-                add(segment, "trkpt", lat=f"{la:.6f}", lon=f"{lo:.6f}")
+    if way:  # a track of its own: it is not part of the route and may lead along a road
+        track = add(root, "trk")
+        add(track, "name", f"{checks.TO_START}{way['place']}")
+        segment = add(track, "trkseg")
+        for la, lo in zip(*coords.lat_lon(*np.array(way["points"]).T)):
+            add(segment, "trkpt", lat=f"{la:.6f}", lon=f"{lo:.6f}")
     ET.indent(root)
     return '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="unicode") + "\n"

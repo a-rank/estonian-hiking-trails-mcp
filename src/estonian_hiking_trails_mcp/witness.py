@@ -75,15 +75,9 @@ def fetch_ways(area: shapely.Geometry, had: int) -> tuple[bytes, int]:
 
 def _samples(lines: np.ndarray, step: float):
     """Points along lines: the number of the line, position, and direction as a unit vector."""
-    length = shapely.length(lines)
-    n = np.maximum(2, np.ceil(length / step).astype(int))
-    which = np.repeat(np.arange(len(lines)), n)
-    s = (np.arange(len(which)) - np.repeat(np.cumsum(n) - n, n) + 0.5) / n[which] * length[which]
-    at = lambda d: shapely.get_coordinates(  # noqa: E731
-        shapely.line_interpolate_point(lines[which], np.clip(s + d, 0, length[which]))
-    )
-    along = at(3) - at(-3)
-    return which, at(0), along / np.maximum(np.hypot(*along.T), 1e-6)[:, None]
+    which, at = coords.evenly(lines, step, 2)
+    spots = shapely.get_coordinates(shapely.line_interpolate_point(lines[which], at))
+    return which, spots, coords.heading(lines[which], at, 3)
 
 
 PATHS = {"path": "path", "footway": "path", "bridleway": "path", "steps": "path", "track": "earth road"}  # our words
@@ -136,11 +130,10 @@ def compare(lines: np.ndarray, body: bytes) -> tuple[np.ndarray, np.ndarray, np.
     gap = shapely.distance(points[i], segments[j])
     fits = (np.abs((direction[i] * along[j]).sum(1)) > 0.87) & (~solid[j] | (gap <= SAME_ROAD))  # within 30 degrees
     i, j, gap = i[fits], j[fits], gap[fits]
-    order = np.lexsort((gap, i))
-    i, nearest = np.unique(i[order], return_index=True)
+    i, best = coords.nearest(i, gap)
     total = np.bincount(which, minlength=len(lines))
     share = lambda flags: np.bincount(which[i], flags, minlength=len(lines)) / total  # noqa: E731
-    j = j[order][nearest]
+    j = j[best]
     return share(np.ones(len(i))), share((solid & ~graded)[j]), share(graded[j])
 
 
@@ -205,23 +198,18 @@ def gaps(lines: np.ndarray, source: np.ndarray, folder: Path) -> np.ndarray:
     same way (`source`). Of known forest roads and of rides 59 % reach 0.2, of lines moved 40 m into the forest one in ten.
     """
     which, spots, along = _samples(lines, 3)
-    offsets = np.r_[ON, ASIDE]
+    offsets, by_x = np.r_[ON, ASIDE], np.argsort(spots[:, 0])
     seen = np.full((len(which), len(offsets)), np.nan, dtype=np.float32)
-
-    def read(corner):
-        file = _tile(folder, corner)
-        return corner, _heights(file.read_bytes()) if file.exists() else None
-
-    with ThreadPoolExecutor(4) as pool:
-        for (x0, y0), heights in pool.map(read, corners(lines)):
-            if heights is None:
-                continue
-            near = np.flatnonzero((np.abs(spots - (x0 + SIDE / 2, y0 + SIDE / 2)) <= SIDE / 2 + 16).all(1))
-            x = np.floor(spots[near, :1] - along[near, 1:] * offsets - x0).astype(int)
-            y = np.floor(spots[near, 1:] + along[near, :1] * offsets - y0).astype(int)
-            inside = (x >= 0) & (x < SIDE) & (y >= 0) & (y < SIDE)
-            k, o = np.nonzero(inside)
-            seen[near[k], o] = heights[SIDE - 1 - y[inside], x[inside]]
+    for x0, y0 in corners(lines):  # one after the other: unpacked, all of them would take 3 GB
+        if not (file := _tile(folder, (x0, y0))).exists():
+            continue
+        near = by_x[slice(*np.searchsorted(spots[:, 0], (x0 - 16, x0 + SIDE + 16), sorter=by_x))]
+        near = near[np.abs(spots[near, 1] - y0 - SIDE / 2) <= SIDE / 2 + 16]
+        x = np.floor(spots[near, :1] - along[near, 1:] * offsets - x0).astype(int)
+        y = np.floor(spots[near, 1:] + along[near, :1] * offsets - y0).astype(int)
+        inside = (x >= 0) & (x < SIDE) & (y >= 0) & (y < SIDE)
+        k, o = np.nonzero(inside)
+        seen[near[k], o] = _heights(file.read_bytes())[SIDE - 1 - y[inside], x[inside]]
     known = ~np.isnan(seen)
     column = lambda values: np.bincount(which, values, minlength=len(lines))  # noqa: E731
     total = np.stack([column(np.where(k, s, 0)) for s, k in zip(seen.T, known.T)], axis=1)

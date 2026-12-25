@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import datetime as dt
 import fcntl
 import functools
+import gc
 import json
 import math
 import os
@@ -107,6 +109,7 @@ WAYS = {
     "no path": 3.0,  # straight over natural land from one way to the next
 }
 WAY_NAMES = list(WAYS)
+# Land that one can follow, see land.py.
 WILD = (
     "beach",
     "shore",
@@ -115,12 +118,11 @@ WILD = (
     "ridge",
     "power line",
     "no path",
-)  # land that one can follow, see land.py
+)
 SOFT = np.array([w in ("path", "earth road", "own track", "forest ride", *WILD) for w in WAYS])
 ROADS = np.array([w in ("gravel road", "paved road", "public road", "main road") for w in WAYS])  # for the car
-MAJOR = np.array(
-    [w in ("public road", "main road") for w in WAYS]
-)  # numbered state roads, all of asphalt: not even crossed
+# Numbered state roads, all of asphalt: not even crossed.
+MAJOR = np.array([w in ("public road", "main road") for w in WAYS])
 OPEN_LAND = 1.5  # how many times more a path or earth road costs outside the forest
 IN_YARD = 2.0  # metres that each metre through a yard costs more; a tenth on a registered road
 LOUD = 300  # metres from a main road within which one hears it
@@ -316,13 +318,9 @@ class Woods:
 
     def share(self, lines: np.ndarray) -> np.ndarray:
         """The share of each line that lies in the forest."""
-        count = np.maximum(2, np.ceil(shapely.length(lines) / 8).astype(int))
-        which = np.repeat(np.arange(len(lines)), count)
-        step = np.arange(len(which)) - np.repeat(np.cumsum(count) - count, count)
-        p = shapely.get_coordinates(
-            shapely.line_interpolate_point(lines[which], (step + 0.5) / count[which], normalized=True)
-        )
-        return np.bincount(which, self.at(p[:, 0], p[:, 1]), minlength=len(lines)) / count
+        which, at = coords.evenly(lines, 8, 2)
+        p = shapely.get_coordinates(shapely.line_interpolate_point(lines[which], at))
+        return np.bincount(which, self.at(p[:, 0], p[:, 1]), len(lines)) / np.bincount(which, minlength=len(lines))
 
 
 @dataclass
@@ -336,9 +334,8 @@ class Network:
     road: list[str]
     open: np.ndarray  # False: an unregistered way through a yard, where no car goes
     behind: np.ndarray  # True: a clearing that runs less than OFF_YARDS from a yard
-    needed: (
-        np.ndarray
-    )  # True: it comes that near to a yard, or crosses water: there a loop may take a bit of asphalt or gravel
+    # True: it comes that near to a yard, or crosses water: there a loop may take a bit of asphalt or gravel.
+    needed: np.ndarray
     yard: np.ndarray  # metres through a yard, but not on a state road
     numbered: np.ndarray  # True: it has a number in the register of roads, so it is hardly closed in a yard
     zones: np.ndarray  # bit i is set if more than 1 m of the edge is in ban zone i
@@ -348,9 +345,8 @@ class Network:
     bare: np.ndarray  # share on open land that is no field, hayfield or yard
     field: np.ndarray  # share over a field, also a small one that counts as an opening in the forest
     forest: np.ndarray  # share in the forest, clearings included
-    ford: (
-        np.ndarray
-    )  # width in metres of a stream it crosses with no bridge or culvert mapped, else 0; a river: at least 8
+    # Width in metres of a stream it crosses with no bridge or culvert mapped, else 0; a river: at least 8.
+    ford: np.ndarray
     fords: list[tuple[float, ...]]  # after how many metres of the edge it crosses such water of 2 m or more
     sights: list[tuple[int, ...]]  # places of kind "sight" within 80 m
     known: np.ndarray  # share that OpenStreetMap has too; nan: not compared
@@ -438,7 +434,7 @@ class Park:
         net = self.network
         return not np.isnan(net.known).any() and np.isnan(net.gap[SOFT[net.way]]).mean() < 0.02
 
-    @property
+    @functools.cached_property
     def covered(self) -> shapely.Geometry:
         return self.outline.buffer(MARGIN)
 
@@ -446,7 +442,8 @@ class Park:
     def within(self) -> np.ndarray:
         """For each edge whether it lies in the park, or at most 100 m beyond: the border often follows a road."""
         middle = shapely.line_interpolate_point(self.network.lines, 0.5, normalized=True)
-        return shapely.dwithin(middle, self.outline, 100)
+        shapely.prepare(self.outline)  # else every way asks all of its corners again, and it takes 50 times as long
+        return shapely.dwithin(self.outline, middle, 100)
 
     @functools.cached_property
     def quiet(self) -> np.ndarray:
@@ -549,9 +546,8 @@ def _download(name: str, had: int) -> int:
         shapely.area if name in AREAS else shapely.length if name in LINES else lambda some: ~shapely.is_empty(some)
     )
     size = measure(shapely.make_valid(shapely.force_2d(shapes)) if name in AREAS else shapes)
-    bad = len(found) - int(
-        (size > 0).sum()
-    )  # no shape at all, a line where there should be an area, or a point for a line
+    # No shape at all, a line where there should be an area, or a point for a line.
+    bad = len(found) - int((size > 0).sum())
     if bad > (0 if name in SURE else 0.01 * len(found)):
         raise services.ServiceError(f"{layer}: {bad} of {len(found)} features came without a proper shape")
     if name == "bans" and not all({"id", "tyyp", "aeg", "tapsustus"} <= set(f["properties"]) for f in found):
@@ -946,16 +942,15 @@ def _join_loose_ends(
     the shapes in `shut`. Returns for each line that was added the number of the way that it leads on."""
     added = []
     lines, index = np.array(ways, dtype=object), STRtree(ways)
-    tips = shapely.get_coordinates(shapely.get_point(np.repeat(lines, 2), np.tile([0, -1], len(lines))))
+    tips = coords.tips(lines)
     loose = np.flatnonzero(cKDTree(tips).query_ball_point(tips, 0.6, return_length=True) == 1)
     points = shapely.points(tips[loose])
     k, j = index.query(points, predicate="dwithin", distance=within)
     other = j != loose[k] // 2
     k, j = k[other], j[other]
     gap = shapely.distance(points[k], lines[j])
-    order = np.lexsort((gap, k))
-    k, first = np.unique(k[order], return_index=True)
-    for a, b, metres in zip(k, j[order][first], gap[order][first]):
+    k, best = coords.nearest(k, gap)
+    for a, b, metres in zip(k, j[best], gap[best]):
         at, kind = lines[b].project(points[a]), kinds[loose[a] // 2]
         joint = LineString([points[a].coords[0], lines[b].interpolate(at).coords[0]])
         if metres >= 0.6 and kind in WILD and kind not in ("beach", "shore") and _enters(joint, shut):
@@ -977,7 +972,7 @@ def _links(rides: np.ndarray, within: float = 150) -> list[LineString]:
     straight to the one that faces it, within 20 degrees, or over more than 60 m within 5. One walks straight on there, so
     this comes before they are joined to the roads."""
     rides = shapely.get_parts(shapely.line_merge(shapely.union_all(rides)))
-    tips = shapely.get_coordinates(shapely.get_point(np.repeat(rides, 2), np.tile([0, -1], len(rides))))
+    tips = coords.tips(rides)
     long = shapely.length(rides)
     straight = []
     for m in (20, 100):  # the direction of each end, over so many metres
@@ -1020,12 +1015,10 @@ def slopes(lines: np.ndarray) -> np.ndarray:
 
 def _side_slopes(lines: np.ndarray) -> np.ndarray:
     """The slope of the ground across each line, at the steepest of three places."""
-    long = np.repeat(shapely.length(lines), 3)
-    at, many = np.tile([0.2, 0.5, 0.8], len(lines)) * long, np.repeat(lines, 3)
-    a, b, middle = (
-        shapely.get_coordinates(shapely.line_interpolate_point(many, np.clip(at + d, 0, long))) for d in (-5, 5, 0)
-    )
-    across = (b - a)[:, ::-1] * (-1, 1) / np.maximum(np.hypot(*(b - a).T), 1e-6)[:, None]
+    many = np.repeat(lines, 3)
+    at = np.tile([0.2, 0.5, 0.8], len(lines)) * shapely.length(many)
+    middle = shapely.get_coordinates(shapely.line_interpolate_point(many, at))
+    across = coords.heading(many, at, 5)[:, ::-1] * (-1, 1)
     return slopes(shapely.linestrings(np.stack([middle - 10 * across, middle + 10 * across], 1))).reshape(-1, 3).max(1)
 
 
@@ -1230,9 +1223,8 @@ def _network(
     spots, e, s = shapely.point_on_surface(spots), natural[i[k]], j[k]  # a way can meet one ditch more than once
     dry = bridged(streams, crossings, spots, s)
     wild = np.isin(way, [WAY_NAMES.index(w) for w in WILD])
-    guess = wild | np.isin(
-        way, [WAY_NAMES.index(w) for w in ("own track", "forest ride")]
-    )  # drawn with no eye for water
+    # Drawn with no eye for water.
+    guess = wild | np.isin(way, [WAY_NAMES.index(w) for w in ("own track", "forest ride")])
     # Where a marked trail crosses, one gets over, by a bridge that no map has or without one: on the way that it runs on, not on land
     # beside it. So does the owner where they have walked.
     trail = _got_over(trails, streams, spots, s) & (~guess | ~wild & (marked >= 0.5))[e]
@@ -1288,12 +1280,13 @@ def _network(
     bank = np.flatnonzero(way == WAY_NAMES.index("river bank"))
     grade[bank] = np.maximum(grade[bank], _side_slopes(lines[bank]))
     gap[soft] = witness.gaps(lines[soft], source[soft], DATA / "trees")
+    named = [p.get("karto_nimi") or p.get("nimetus") or "" for p in [*props, *more]]
     return Network(
         nodes=np.array(nodes),
         ends=np.array(ends, dtype=np.int32),
         lines=lines,
         way=way,
-        road=[p.get("karto_nimi") or p.get("nimetus") or "" for p in (([*props, *more])[i] for i in source)],
+        road=[named[i] for i in source],
         open=~(own & ~numbered & (marked < 0.5) & (in_yard > np.minimum(15, 0.5 * length))),
         behind=(way == WAY_NAMES.index("forest ride")) & (marked < 0.9) & (walked == "") & near_yard,
         needed=near_yard | wet_feet,
@@ -1421,8 +1414,42 @@ def _got_over(lines: np.ndarray, streams: Shapes, spots: np.ndarray, which: np.n
 # ---------------------------------------------------------------------------------------------------- load
 
 
-_state = {"park": None, "stamp": None, "heights": None, "error": "", "thread": None}
-_loading = threading.Lock()
+IDLE = 600  # seconds after the last question or renewal, after which the park leaves the memory
+_state = {"park": None, "stamp": None, "heights": None, "error": "", "thread": None, "users": 0, "timer": None}
+_loading, _counting, _renewing = threading.Lock(), threading.Lock(), threading.Lock()
+
+
+@contextlib.contextmanager
+def in_use():
+    """Whoever asks something or renews the map is in here. Ten minutes after the last of them is done the park leaves the memory, because
+    agents keep a server for days and ask it now and then. The next question reads it again, which takes about a second."""
+    with _counting:
+        _state["users"] += 1
+        if _state["timer"]:
+            _state["timer"].cancel()
+    try:
+        yield
+    finally:
+        with _counting:
+            _state["users"] -= 1
+            if not _state["users"]:
+                timer = _state["timer"] = threading.Timer(IDLE, lambda: _give_back(timer))
+                timer.daemon = True
+                timer.start()
+
+
+def _give_back(timer) -> None:
+    """Give back the memory of the park, of what was worked out for it, and of the heights, unless somebody has come since the timer was
+    set: then another one is running, or will."""
+    with _counting:
+        if _state["users"] or _state["timer"] is not timer:
+            return
+        with _loading:
+            _state.update(park=None, stamp=None, heights=None)
+    _units.cache_clear()
+    gc.collect()
+    with contextlib.suppress(AttributeError, OSError):  # not every system can take back what Python has freed
+        ctypes.CDLL(None).malloc_trim(0)
 
 
 def _packed(park: Park) -> bytes:
@@ -1445,20 +1472,27 @@ def renew(everything: bool = False, pause: float = 0) -> bool:
 
     def work():
         try:
-            _state["error"] = "; ".join(refresh(everything).values())
+            with in_use():
+                _state["error"] = "; ".join(refresh(everything).values())
         except Exception as e:  # told by park_data; the old copy stays in use
             _state["error"] = f"{type(e).__name__}: {e}"
 
-    if _state["thread"] and _state["thread"].is_alive():
-        return False
-    with contextlib.suppress(FileNotFoundError):
-        if time.time() - (DATA / "last-attempt").stat().st_mtime < pause:
+    with _renewing:
+        if renewal():
             return False
-    DATA.mkdir(parents=True, exist_ok=True)
-    (DATA / "last-attempt").touch()
-    _state["thread"] = threading.Thread(target=work, daemon=True, name="refresh")
-    _state["thread"].start()
+        with contextlib.suppress(FileNotFoundError):
+            if time.time() - (DATA / "last-attempt").stat().st_mtime < pause:
+                return False
+        DATA.mkdir(parents=True, exist_ok=True)
+        (DATA / "last-attempt").touch()
+        _state["thread"] = threading.Thread(target=work, daemon=True, name="refresh")
+        _state["thread"].start()
     return True
+
+
+def renewal() -> threading.Thread | None:
+    """The renewal that is running now, if there is one."""
+    return _state["thread"] if _state["thread"] and _state["thread"].is_alive() else None
 
 
 def load() -> Park:
@@ -1502,20 +1536,25 @@ def last_error() -> str:
     return _state["error"]
 
 
+def _grid() -> tuple[np.ndarray, int, int]:
+    """The height of the ground every 10 m, in decimetres, and the west and north edge of the grid."""
+    file, kept = _layers() / "heights.npz", _state["heights"]
+    if kept is None or kept[0] != file.stat().st_mtime_ns:  # another one may have been downloaded
+        stamp = file.stat().st_mtime_ns
+        with np.load(file) as f:
+            kept = _state["heights"] = stamp, (f["grid"], int(f["west"]), int(f["north"]))
+    return kept[1]
+
+
 def _ground() -> tuple[np.ndarray, int, int]:
-    """The height of the ground every 10 m, in metres, and the west and north edge of the grid."""
-    if _state["heights"] is None:
-        with np.load(_layers() / "heights.npz") as f:
-            _state["heights"] = f["grid"], int(f["west"]), int(f["north"])
-    grid, west, north = _state["heights"]
+    """The same in metres."""
+    grid, west, north = _grid()
     return grid.astype(np.float32) / 10, west, north
 
 
 def heights(x: np.ndarray, y: np.ndarray) -> np.ndarray:
     """Ground height in metres at each point."""
-    if _state["heights"] is None:
-        _ground()
-    grid, west, north = _state["heights"]
+    grid, west, north = _grid()
     row = np.clip(((north - y) // 10).astype(int), 0, grid.shape[0] - 1)
     column = np.clip(((x - west) // 10).astype(int), 0, grid.shape[1] - 1)
     return grid[row, column] / 10

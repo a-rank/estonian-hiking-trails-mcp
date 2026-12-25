@@ -15,6 +15,7 @@ from shapely.geometry import LineString, Point
 from shapely.ops import substring
 
 from . import loops, routes
+from .loops import steps, trail
 from .park import SHORT_CUT, WADE, Park
 
 GONE = "leads where no way is allowed"  # what is wrong with a loop until its last such piece is led another way
@@ -72,17 +73,16 @@ def mend(
     if loop.ring is None:
         return None
     here = None if loop.gone else loop.links.nodes(loop.ring)
-    seen = here and routes._figures(
-        net, g.ways(here), here
-    )  # what it runs on; nothing if the map shows them something new there
+    # What it runs on; nothing if the map shows them something new there.
+    seen = routes.Facts(net, here) if here else None
     seen = None if not seen or _spoilt(seen, hard) else seen
-    if liked and seen and wishes == Wishes() and (not fits or fits(g.ways(here))):
+    if liked and seen and wishes == Wishes() and (not fits or fits(steps(net, here))):
         return here  # nothing forbids it, and they want it as it is
 
     def fault(nodes: list[int]) -> str:
         if any(pair not in net.between for pair in zip(nodes, nodes[1:])):
             return GONE
-        return rules.fault(net, nodes, g.ways(nodes))
+        return rules.fault(net, nodes)
 
     shape = np.array(line.coords)
     square = max(routes._square(shape, line.length), routes._square(shape, line.length, (10, 15, 20, 25)))
@@ -100,7 +100,7 @@ def mend(
         # They have seen what a loop that they like looks like: its shape and its longest stretch on a road may stay, but not get worse.
         rules = replace(routes.LIKED, square=square, hooks=hooks, pinch=pinch) if liked else routes.Rules()
         if liked and seen:
-            rules = replace(rules, run=max(rules.run, seen["hard_run"]), idle=max(rules.idle, seen["idle_run"]))
+            rules = replace(rules, run=max(rules.run, seen.hard_run), idle=max(rules.idle, seen.idle_run))
         if loop.on_road(wishes.through):
             rules = replace(rules, run=ON_ROAD, idle=ON_ROAD)
         rules = replace(rules, fits=fits)
@@ -112,7 +112,7 @@ def mend(
             if not (ring := _follow(loop, some, off, longer, low, high, fault, not liked, hold)):
                 continue
             nodes = routes.begun(park, loop.links.nodes(ring), wishes.begin)
-            new = routes.line_of(net, g.ways(nodes), nodes[0])
+            new = routes.line_of(net, nodes)
             if (kept := left(line, new)) < (HALF if liked else THIRD):
                 continue
             value = loop.links.worth(ring) + WISH * sum(met for _, met in wishes.met(line, new))
@@ -124,12 +124,12 @@ def mend(
     return None
 
 
-def _spoilt(f: dict, hard: float) -> bool:
+def _spoilt(f: routes.Facts, hard: float) -> bool:
     """Whether the map shows something on a loop by now that the owner never saw there: more asphalt or gravel than so many metres of
     `hard` roads, or water with no bridge. Its shape is as it was when they said that it is good."""
-    whole = f["metres"]
-    roads = (f["hard"] * whole, routes.HARD * whole), (f["hard_run"], routes.HARD_RUN), (f["idle_run"], routes.ACROSS)
-    return any(now > max(most, hard + 50) for now, most in roads) or f["ford"] >= WADE or f["jumps"] > routes.JUMPS
+    roads = (f.on.hard, routes.HARD * f.on.metres), (f.hard_run, routes.HARD_RUN), (f.idle_run, routes.ACROSS)
+    water = f.ford >= WADE or routes._jumps(f.fords, f.on.metres) > routes.JUMPS
+    return water or any(now > max(most, hard + 50) for now, most in roads)
 
 
 def _some(shown: list) -> list[list]:
@@ -186,7 +186,8 @@ def _follow(
     now = loop.links.metres(loop.ring)
     keep = {v for pair in loop.must for v in pair}
     fixed = loop.must | (loop.untouched(AROUND if hold == "far" else 0) if hold != "none" else set())
-    ring = loops.settle(loop.links, loop.ring, least, max(most, now), fault, keep, fixed=fixed, wide=True)
+    loop.links.judge(fault)
+    ring = loops.Better(loop.links, least, max(most, now), keep, fixed=fixed, wide=True).settle(loop.ring)
     # The rules may have sent it back there. Beside a link so dear every detour looks cheap, so this is no loop to go on with.
     return None if ring and off & {frozenset(pair) for pair in zip(ring, ring[1:])} else ring
 
@@ -199,8 +200,8 @@ class _Loop:
         x0, y0, x1, y1 = line.bounds
         near = ((net.nodes > (x0 - ROOM, y0 - ROOM)) & (net.nodes < (x1 + ROOM, y1 + ROOM))).all(1)
         use = g.use & near[net.ends].all(1)
-        kept = np.zeros(len(net.lines), bool)
-        kept[routes.as_links(park, use, g.cost).edges] = True  # what has become a dead end can't be part of a loop
+        # What has become a dead end can't be part of a loop.
+        kept = loops.without_dead_ends(net.ends, use, len(net.nodes))
         pieces: list[list[int]] = []
         for piece in trace(net, line):
             on = False
@@ -261,10 +262,7 @@ class _Loop:
                     indices=a,
                     return_predecessors=True,
                 )
-                way = [b]
-                while way[-1] != a and far[b] < 1.2 * old.length + SAME_WAY:
-                    way.append(int(before[way[-1]]))
-                way = way[::-1]
+                way = trail(before, a, b) if far[b] < 1.2 * old.length + SAME_WAY else [b]
             others = {v for piece in pieces for v in piece} - {a, b}
             if way[0] != a or others & set(way):
                 k += 1
@@ -296,9 +294,6 @@ class _Loop:
     def pairs(self) -> list[frozenset]:
         return [frozenset(pair) for pair in zip(self.ring, self.ring[1:])]
 
-    def _numbers(self, ring: list[int]) -> list[int]:
-        return [self.links.between[pair] for pair in zip(ring, ring[1:])]
-
     def _between(self, a: int, b: int) -> LineString:
         """The old line from one of its points to the next."""
         begin, end = (self.line.project(Point(self.net.nodes[v])) for v in (a, b))
@@ -318,16 +313,16 @@ class _Loop:
 
     def _drawn(self, number: int) -> LineString:
         nodes, edges = self.links.chains[number]
-        return routes.line_of(self.net, edges, nodes[0]) if edges else self._between(*nodes)
+        return routes.line_of(self.net, nodes) if edges else self._between(*nodes)
 
     def nearest(self, spot: tuple[float, float]) -> frozenset:
         """The link of the loop that is nearest to a spot."""
-        far = [self._drawn(k).distance(Point(spot)) for k in self._numbers(self.ring)]
+        far = [self._drawn(k).distance(Point(spot)) for k in steps(self.links, self.ring)]
         return self.pairs()[int(np.argmin(far))]
 
     def untouched(self, around: float) -> set[frozenset]:
         """The links that the loop had from the beginning, and that lie so many metres off all places where it was changed."""
-        lines = [self._drawn(k) for k in self._numbers(self.ring)]
+        lines = [self._drawn(k) for k in steps(self.links, self.ring)]
         far = [not around or all(line.distance(spot) > around for spot in self.changed) for line in lines]
         return {pair for pair, off in zip(self.pairs(), far) if off and pair in self.first}
 
@@ -350,10 +345,8 @@ class _Loop:
     def change(self, pair: frozenset | None, low: float, high: float, spare: float) -> bool:
         """The best change that takes one link off the loop, or without one the best that makes it longer. To give up a km of the loop
         has to be worth `spare`."""
-        links, new = (
-            self.links,
-            loops._Changes(loops._Around(self.links, self.ring, {}, room=loops.WIDER[0]), self.ring),
-        )
+        links = self.links
+        new = loops._Changes(loops._Around(links, self.ring, room=loops.WIDER[0]), self.ring)
         now = new.now[1]
         fits = np.isfinite(new.cost) & (new.length <= max(high, now))
         if pair:
@@ -362,14 +355,14 @@ class _Loop:
             fits &= new.length >= min(low, 1.08 * now)
         fits &= new.leaves({v for link in self.must for v in link}, self.must)
         # Enough of what it was has to be left.
-        old = np.array([pair in self.first for pair in self.pairs()]) * links.length[self._numbers(self.ring)]
+        old = np.array([pair in self.first for pair in self.pairs()]) * links.length[steps(self.links, self.ring)]
         up_to = np.r_[0, np.cumsum(old)]
         x, y = np.ogrid[: len(old), : len(old)]
         fits &= up_to[-1] - (up_to[y] - up_to[x] + np.where(y > x, 0, up_to[-1])) >= min(self.stay, up_to[-1])
         i, j = np.nonzero(fits)
         if not len(i):
             return False
-        at = np.r_[0, np.cumsum(links.length[self._numbers(self.ring)])]
+        at = np.r_[0, np.cumsum(links.length[steps(self.links, self.ring)])]
         lost = at[j] - at[i] + np.where(j > i, 0, at[-1])
         added = new.length[i, j] - now + lost
         gone = links.length[links.between[tuple(pair)]] if pair else added  # to make it longer is what is wanted
@@ -413,14 +406,11 @@ class _Loop:
             if on[v]:
                 far[k], far[k, v] = np.inf, 0
 
-        def way(k: int, v: int) -> list[int]:
-            out = [v]
-            while (last := int(before[k, out[-1]])) >= 0:
-                out.append(last)
-            return out[::-1]
-
         ring, pairs = self.ring[:-1], self.pairs()
-        metres, at = links.length[self._numbers(self.ring)], np.r_[0, np.cumsum(links.cost[self._numbers(self.ring)])]
+        metres, at = (
+            links.length[steps(self.links, self.ring)],
+            np.r_[0, np.cumsum(links.cost[steps(self.links, self.ring)])],
+        )
         i, j = np.nonzero(np.isfinite(far[0, ring][:, None] + far[1, ring][None, :]))
         i, j = i[i != j], j[i != j]
         part = np.abs(at[j] - at[i])
@@ -428,7 +418,7 @@ class _Loop:
         best, value = None, links.worth(self.ring) - WORSE
         for k in np.argsort(more, kind="stable")[:80]:
             x, y = int(i[k]), int(j[k])
-            there, back = way(0, ring[x]), way(1, ring[y])
+            there, back = trail(before[0], a, ring[x]), trail(before[1], b, ring[y])
             if set(there) & set(back):
                 continue
             new = there[::-1] + back

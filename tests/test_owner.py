@@ -63,12 +63,12 @@ def test_good_loops_are_worth_more_than_refused_ones(said):
 
 def _again(one: dict) -> tuple:
     """A loop that the owner called good, as they want it: how much of it is left, and which of their wishes are met."""
-    park, g = review._now["park"], review._now["graph"]
+    park = review._now["park"]
     line, wishes = LineString(one["points"]), review._wishes(one["wishes"])
     nodes = mend.mend(park, line, wishes, 5000, 15_000, liked=True)
     if not nodes:
         return 0.0, []
-    new = routes.as_route(park, g, nodes, wishes.begin).line
+    new = routes.as_route(park, nodes, wishes.begin).line
     return mend.left(line, new), [met for _, met in wishes.met(line, new)]
 
 
@@ -93,9 +93,10 @@ def test_the_loops_on_the_page_are_still_on_the_network():
 def test_good_loops_can_still_be_kept_and_mended(said):
     """Of the first review 88 of 91 could be kept, half of them with 9 tenths of their way, and 7 of 8 wishes were met."""
     good = [v for v in said.loops if v["verdict"] == "good"]
-    review._now.update(park=said.park, graph=routes.graph(said.park, 0, "search"))
+    review._now.update(park=said.park)
+    routes.graph(said.park, 0, "search")  # once for all processes
     with review._workers() as workers:
-        done = workers.map(_again, good, chunksize=2)
+        done = list(workers.map(_again, good, chunksize=2))
     left = np.array([share for share, _ in done])
     met = [v for _, wishes in done for v in wishes]
     assert (left >= mend.HALF).mean() >= 0.93, f"{(left >= mend.HALF).sum()} of {len(good)} are kept"

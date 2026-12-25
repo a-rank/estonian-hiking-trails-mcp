@@ -18,6 +18,9 @@ from shapely import STRtree
 from shapely.geometry import LineString, Point
 from shapely.ops import substring
 
+from . import coords
+from .loops import trail
+
 NARROW = ("1-2 m", "2-4 m")  # streams that one gets over without a bridge
 CELL = 10  # metres between the heights
 RING = 500  # a link that closes a smaller ring than this, in metres, leads nowhere new
@@ -41,7 +44,7 @@ def _strokes(lines: np.ndarray, turn: float = 35) -> np.ndarray:
     parts = _merged(lines)
     parts = parts[shapely.length(parts) > 0.5]
     long, n = shapely.length(parts), len(parts)
-    tips = shapely.get_coordinates(shapely.get_point(np.repeat(parts, 2), np.tile([0, -1], n)))
+    tips = coords.tips(parts)
     before = shapely.line_interpolate_point(np.repeat(parts, 2), np.c_[np.minimum(20, long), long - 20].clip(0).ravel())
     out = tips - shapely.get_coordinates(before)
     out /= np.maximum(np.hypot(*out.T), 1e-6)[:, None]
@@ -185,9 +188,7 @@ def _longest_ways(points: np.ndarray, along: np.ndarray, high: np.ndarray, short
         far, before = dijkstra(here, indices=a, return_predecessors=True)
         if far.max() < shortest:
             continue
-        way = [int(np.argmax(far))]
-        while way[-1] != a:
-            way.append(int(before[way[-1]]))
+        way = trail(before, a, np.argmax(far))[::-1]
         if high[some[way]].mean() >= 0.5:
             out.append(LineString(_no_hooks(points[some[way]])).simplify(5))
         if len(rest := np.setdiff1d(np.arange(len(some)), way)) >= fewest:
@@ -262,9 +263,8 @@ def lead_on(
     gap, at = shapely.distance(tips[k], ways[j]), shapely.line_locate_point(ways[j], tips[k])
     onward = shapely.length(ways[which[k]]) + gap + _back(ways, index, which, starts, k, j, at) >= RING
     k, j, gap = k[onward], j[onward], gap[onward]
-    order = np.lexsort((gap, k))
-    k, first = np.unique(k[order], return_index=True)
-    j = j[order][first]
+    k, best = coords.nearest(k, gap)
+    j = j[best]
     at = shapely.line_locate_point(ways[j], tips[k])
     ends = shapely.line_interpolate_point(ways[j], at)
     lines = shapely.linestrings(np.stack([shapely.get_coordinates(tips[k]), shapely.get_coordinates(ends)], axis=1))
@@ -322,18 +322,18 @@ def short_cuts(nodes, ends, lines, usable, wild, barriers: STRtree, level, withi
     free[index.query(inner, predicate="intersects")[0]] = (
         False  # another way lies between, or it crosses its own at the end
     )
-    spots = shapely.line_interpolate_point(np.repeat(straight, 3), np.tile([0.3, 0.5, 0.7], len(a)), normalized=True)
-    free[index.query(spots, predicate="dwithin", distance=8)[0] // 3] = False  # or runs right beside it
-    a, b, gap, straight = (v[free] for v in (a, b, gap, straight))
-    keep = wild(straight) >= 0.95
-    a, b, gap, straight = (v[keep] for v in (a, b, gap, straight))
-    keep = level(straight)
-    keep[barriers.query(straight, predicate="intersects")[0]] = False
-    a, b, gap, straight = (v[keep] for v in (a, b, gap, straight))
-    order = np.argsort(a, kind="stable")
-    a, b, gap, straight = (v[order] for v in (a, b, gap, straight))
-    keep = _far_apart(graph, a, b, gap, within)
-    a, b, gap, straight = (v[keep] for v in (a, b, gap, straight))
+    some = np.flatnonzero(free)
+    spots = shapely.line_interpolate_point(
+        np.repeat(straight[some], 3), np.tile([0.3, 0.5, 0.7], len(some)), normalized=True
+    )
+    free[some[index.query(spots, predicate="dwithin", distance=8)[0] // 3]] = False  # or runs right beside it
+    free[STRtree(straight).query(barriers.geometries, predicate="intersects")[1]] = False
+    some = np.flatnonzero(free)
+    some = some[np.argsort(a[some], kind="stable")]
+    some = some[_far_apart(graph, a[some], b[some], gap[some], within)]  # what takes longest for each comes last
+    some = some[wild(straight[some]) >= 0.95]
+    some = some[level(straight[some])]
+    a, b, gap, straight = (v[some] for v in (a, b, gap, straight))
     middle, out = (nodes[a] + nodes[b]) / 2, []
     beside, crossing, dropped = cKDTree(middle), STRtree(straight), np.zeros(len(a), bool)
     for k in np.argsort(gap, kind="stable"):  # the short ones first, and none beside or across another

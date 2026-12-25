@@ -225,6 +225,10 @@ def test_no_loop_is_put_together_from_pieces_of_others():
     assert review.choose(metres, long, np.ones(7), there=5) == [0, 1, 2, 3, 4, 6], (
         "what is there stays, and keeps out only 5"
     )
+    metres, long = in_common(5, *((4, k, m) for k, m in enumerate((637, 631, 654, 578))))
+    assert review.choose(metres, long * 5, np.ones(5), there=4) == [0, 1, 2, 3, 4], "just half of it is not too much"
+    metres, long = in_common(4, *((3, k, 180) for k in range(3)))
+    assert review.choose(metres, long, np.ones(4), there=3) == [0, 1, 2], "over half of the new one is on those there"
 
 
 def test_remarks_with_the_same_words_are_one():
@@ -298,7 +302,8 @@ def small(tmp_path_factory):
         other = routes.save(routes.Route("", "new", ["new"], found[0].line.reverse()))
         review.describe(words, [[*sets[0][1:], other], sets[1]], SETS)
         second = json.loads((folder / "loops.json").read_text())
-    return SimpleNamespace(park=parks.load(), first=first, found=found, sets=sets, second=second)
+    park, words = parks.load(), "between Kolga and Kolgaküla"
+    return SimpleNamespace(park=park, land=review.Land(park, words), first=first, found=found, sets=sets, second=second)
 
 
 def beside(line, others):
@@ -340,26 +345,25 @@ def test_the_page_tells_what_loops_share(small):
 def test_no_other_loop_fits(small, monkeypatch):
     """Another search of the whole place beside these finds none more. What it asks about each loop, by its ways, is what the choice
     asks, by its line."""
-    found, park = small.sets[0], small.park
+    found, park, land = small.sets[0], small.park, small.land
     monkeypatch.setattr(review, "LEAST", -9)
     said: list[str] = []
-    again = review.one_set(park, "between Kolga and Kolgaküla", SETS[0], said.append, stay=found)
+    again = review.one_set(land, SETS[0], said.append, stay=found)
     assert [r.id for r in again] == [r.id for r in found] and "new ones fit" in said[-1]
-    some, fits = found[::2], review.Beside(park, found[::2])  # beside every second one some do fit
-    g = routes.graph(park, 0, "search", places.part(park, "between Kolga and Kolgaküla"))
-    links = routes.as_links(park, g.use, g.cost)
-    grown = [links.nodes(r) for ring in loops.rings(links)[::3] if (r := loops.grow(links, ring, 3000, 5000))]
-    lines = [r.line for r in some] + [routes.line_of(park.network, g.ways(v), v[0]) for v in grown]
-    n, metres, long = len(some), review.common(park, lines), np.array([line.length for line in lines])
+    some, fits = found[::2], review.Beside(land.shared, found[::2])  # beside every second one some do fit
+    links, n = land.links, len(some)
+    grown = [links.nodes(r) for ring in loops.rings(links)[::3] if (r := loops.grow(links, ring, [(3000, 5000)])[0])]
+    lines = [*some, *(routes.as_route(park, v) for v in grown)]
+    metres, long = land.shared.common(lines), np.array([r.line.length for r in lines])
     choice = []
     for k in range(n, len(lines)):
         these = [*range(n), k]
-        choice.append(n in review.choose(metres[np.ix_(these, these)], long[these], np.ones(n + 1), n, tries=1))
-    answers = [fits(g.ways(v)) for v in grown]
-    assert len(grown) > 40 and np.mean(np.array(choice) == answers) > 0.93
-    alone, same = review.Beside(park, some[1:]), fits.without(0)
-    assert [alone(g.ways(v)) for v in grown] == [same(g.ways(v)) for v in grown] and (alone.taken == same.taken).all()
-    taken = shapely.union_all(shapely.buffer(lines[:n], 1))
+        choice.append(n in review.choose(metres[np.ix_(these, these)], long[these], np.ones(n + 1), n))
+    ways = [loops.steps(park.network, v) for v in grown]
+    assert len(grown) > 40 and np.mean(np.array(choice) == [fits(v) for v in ways]) > 0.93
+    alone, same = review.Beside(land.shared, some[1:]), fits.without(0)
+    assert [alone(v) for v in ways] == [same(v) for v in ways] and (alone.taken == same.taken).all()
+    taken = shapely.union_all(shapely.buffer([r.line for r in some], 1))
     assert shapely.intersection(shapely.union_all(park.network.lines[fits.taken]), taken).length > 0.9 * long[:n].sum()
 
 
@@ -382,13 +386,17 @@ def test_what_the_owner_spoke_of_stays(small, tmp_path, monkeypatch):
     mine.put(review.LAND, {"spots": [{"x": 600_000, "y": 6_600_000, "words": "and here?"}]})
     mine.put(long.id, {"verdict": "maybe"})
     spots = [long.line.interpolate(k / 10, normalized=True) for k in range(1, 10)]
-    here, able = small.park, lambda p: mend.mend(here, long.line, mend.Wishes(away=[(p.x, p.y)]), 5000, 6000)  # noqa: E731
-    spot = next(p for p in spots if able(p))
+    away = lambda p: mend.Wishes(away=[(p.x, p.y)])  # noqa: E731
+    led = lambda p: mend.mend(small.park, long.line, away(p), 5000, 6000)  # noqa: E731
+    spot = next(p for p in spots if (v := led(p)) and away(p).met(long.line, _line(v))[0][1])
     (tmp_path / "wishes.json").write_text(json.dumps({long.id: {"away": [[spot.x, spot.y]]}}))
-    seen, new = [], routes.Route("", "new", ["new"], bad.line.reverse(), score=2.0)
+    links, there = small.land.links, {review._ways(small.park.network, r) for r in small.found}
+    grown = (loops.grow(links, ring, [(3000, 5000)])[0] for ring in loops.rings(links))
+    others = (routes.as_route(small.park, links.nodes(ring)) for ring in grown if ring)
+    seen, new = [], next(r for r in others if review._ways(small.park.network, r) not in there)
 
-    def one_set(park, words, spans, say, stay, more, refused):
-        assert [line.equals(bad.line) for line in refused] == [True], "the one that they said no to"
+    def one_set(land, spans, say, stay, more):
+        assert [line.equals(bad.line) for line in land.refused] == [True], "the one that they said no to"
         seen.append((stay, more))
         return [*stay, *more, *([new] if spans == SETS[0] else [])]
 
@@ -417,14 +425,9 @@ def test_loops_that_have_come_to_repeat_each_other(small, monkeypatch):
     """The one that has changed more is mended beside the others. If neither can be, the better one stays. The rest is left alone."""
     monkeypatch.setattr(review.routes, "read", lambda route: before[route])
 
-    def small_ways(line):
-        nodes = [v for piece in mend.trace(small.park.network, line) for v in piece]
-        return [
-            small.park.network.between[pair] for pair in zip(nodes, nodes[1:]) if pair in small.park.network.between
-        ]
-
-    mine = small.sets[0]
-    alone = lambda r: review.Beside(small.park, [v for v in mine if v is not r], review.STRICTER)(small_ways(r.line))  # noqa: E731
+    small_ways = lambda line: review._edges(small.park.network, routes.Route("", "", [""], line))  # noqa: E731
+    mine, shared = small.sets[0], small.land.shared
+    alone = lambda r: review.Beside(shared, [v for v in mine if v is not r], review.STRICTER)(small_ways(r.line))  # noqa: E731
     one = next(r for r in mine if alone(r))
     two, *rest = [r for r in mine if r is not one]
     twin = routes.Route(
@@ -439,13 +442,13 @@ def test_loops_that_have_come_to_repeat_each_other(small, monkeypatch):
         return routes.replace(one, name="mended")
 
     some = [two, twin, *rest]
-    review._part(small.park, some, again)
+    review._part(shared, some, again)
     assert asked == ["twin"] and [r.name for r in some] == [two.name, "mended", *(r.name for r in rest)]
     some = [twin, two, *rest]
-    review._part(small.park, some, lambda route, fits: None)
+    review._part(shared, some, lambda route, fits: None)
     assert [r.name for r in some] == [two.name, *(r.name for r in rest)]
     some = list(small.sets[0])
-    review._part(small.park, some, lambda route, fits: pytest.fail("they do not repeat each other"))
+    review._part(shared, some, lambda route, fits: pytest.fail("they do not repeat each other"))
     assert some == small.sets[0]
 
 
@@ -495,14 +498,14 @@ def test_a_loop_keeps_its_number(small):
 def whole():
     """Good loops of 5 to 9 km from different places, as nodes and as they are saved."""
     park = parks.load()
-    found, tried = routes.search(park, None, [], None, 5, 9, 0.25, 0, 6, places.part(park, "west of Võsu"), store=False)
+    found, tried = routes.search(park, None, [], 5, 9, 0.25, 0, 6, places.part(park, "west of Võsu"), store=False)
     assert len(found) >= 4, tried
     lines = [LineString(np.round(r.line.coords, 1)) for r in found]
     return SimpleNamespace(park=park, net=park.network, g=routes.graph(park, 0, "search"), lines=lines)
 
 
 def _drawn(whole, nodes):
-    return routes.line_of(whole.net, whole.g.ways(nodes), nodes[0])
+    return routes.line_of(whole.net, nodes)
 
 
 @on_the_park
@@ -555,12 +558,14 @@ def test_a_loop_is_led_where_it_is_wanted(whole):
             nodes = mend.mend(whole.park, line, mend.Wishes(through=[(spot.x, spot.y)]), 5000, 9000, liked=True)
             assert nodes and mend.left(line, _drawn(whole, nodes)) >= mend.HALF
             led += _drawn(whole, nodes).distance(spot) < 1
-        spot = line.interpolate(0.3, normalized=True)
-        nodes = mend.mend(whole.park, line, mend.Wishes(away=[(spot.x, spot.y)]), 5000, 9000, liked=True)
-        off += _drawn(whole, nodes).distance(spot) > 15
+        for at in (0.1, 0.5, 0.9):
+            spot = line.interpolate(at, normalized=True)
+            nodes = mend.mend(whole.park, line, mend.Wishes(away=[(spot.x, spot.y)]), 5000, 9000, liked=True)
+            off += _drawn(whole, nodes).distance(spot) > 15
         nodes = mend.mend(whole.park, line, mend.Wishes(longer=True), 5000, 13_000, liked=True)
         longer += _drawn(whole, nodes).length >= 1.19 * line.length
-    assert led >= 5 and off >= len(whole.lines) - 1 and longer >= len(whole.lines) - 2
+    # Not everywhere is there another way: on 2026-12-25 at 15 of 18 places.
+    assert led >= 5 and off >= 2 * len(whole.lines) and longer >= len(whole.lines) - 2, (led, off, longer)
 
 
 @on_the_park
@@ -586,9 +591,9 @@ def test_what_a_mended_loop_keeps(whole):
                 nodes = mend.mend(park, line, mend.Wishes(away=[(spot.x, spot.y)]), 5000, 13_000, liked)
                 assert nodes or not liked, "a loop that they like stays, also if the wish can't be met"
                 if nodes:
-                    new, f = _drawn(whole, nodes), routes._figures(whole.net, whole.g.ways(nodes), nodes)
+                    new, f = _drawn(whole, nodes), routes.Facts(whole.net, nodes)
                     assert new.length >= min(5000, line.length) - 1 and mend.left(line, new) >= least - 0.001
-                    assert f["hard_run"] <= 301 and f["idle_run"] <= 31 and not routes.meets_itself(new)
+                    assert f.hard_run <= 301 and f.idle_run <= 31 and not routes.meets_itself(new)
                     checked += 1
     assert checked > 20
 
@@ -630,13 +635,12 @@ def test_what_was_said_lasts(tmp_path, monkeypatch):
 
 
 def _line(nodes):
-    net = parks.load().network
-    return routes.line_of(net, [net.between[pair] for pair in zip(nodes, nodes[1:])], nodes[0])
+    return routes.line_of(parks.load().network, nodes)
 
 
 @on_the_park
 def test_land_too_small_for_a_loop():
-    assert review.one_set(parks.load(), "west of 25.47", ((13, 15),)) == []
+    assert review.one_set(review.Land(parks.load(), "west of 25.47"), ((13, 15),)) == []
 
 
 @pytest.mark.connects

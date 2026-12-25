@@ -44,6 +44,15 @@ def _links(net, doors=None, dear={}, also=()):
     return loops.Links(net, use, net.cost, np.zeros(len(net.nodes), bool) if doors is None else doors, dear, also)
 
 
+def _climb(links, ring, low, high):
+    """Made as good as it gets, whatever the rules say, and without a look at its hooks."""
+    return loops.Better(links, low, high)._climb(ring, ruled=False, hooked=False)
+
+
+def _grow(links, ring, low, high):
+    return loops.grow(links, ring, [(low, high)])[0]
+
+
 def _plain(net, nodes):
     """Cost, length and signed area of a loop, by its nodes."""
     e = [net.between[pair] for pair in zip(nodes, nodes[1:])]
@@ -68,6 +77,25 @@ def _ways_outside(net, ring, a, b):
                 go([*way, n])
 
     go([a])
+    return out
+
+
+def every_loop(net, low, high):
+    """Every loop between two lengths that passes no point twice, each once, by its nodes: by trying all of them."""
+    beside, out = {}, []
+    for a, b in net.pairs:
+        beside.setdefault(a, []).append(b), beside.setdefault(b, []).append(a)
+
+    def go(way, metres):
+        for n in beside[way[-1]]:
+            more = metres + net.length[net.between[way[-1], n]]
+            if n == way[0] and len(way) > 2 and way[1] < way[-1] and low <= more <= high:
+                out.append([*way, n])
+            elif n > way[0] and n not in way and more <= high:
+                go([*way, n], more)
+
+    for start in beside:
+        go([start], 0.0)
     return out
 
 
@@ -119,7 +147,7 @@ def test_every_change_of_a_loop():
         links = _links(net, also=np.unique(net.ends))  # so that every node is a point
         rings = loops.rings(links)
         for ring in rings[:: max(1, len(rings) // 3)]:
-            ring = loops.improve(links, ring, 400, 900)
+            ring = _climb(links, ring, 400, 900)
             new = loops._Changes(loops._Around(links, ring, {}), ring)
             assert new.now[:3] == pytest.approx(_plain(net, ring))
             for i, j in itertools.permutations(range(len(ring) - 1), 2):
@@ -145,7 +173,7 @@ def test_loops_over_one_more_point():
     for seed in range(10):
         net = _town(seed, side=4)
         links = _links(net, also=np.unique(net.ends))
-        ring = loops.improve(links, loops.rings(links)[0], 400, 900)
+        ring = _climb(links, loops.rings(links)[0], 400, 900)
         new = loops._Changes(loops._Around(links, ring, {}), ring)
         best: dict[int, float] = {}
         i, j, k, numbers = new.over(near=len(ring))
@@ -174,8 +202,8 @@ def test_a_wide_look_makes_loops_better():
     for seed in range(8):
         links = _links(_town(seed, side=10))
         for ring in loops.rings(links)[::9]:
-            if ring := loops.grow(links, ring, 1500, 2500):
-                narrow, wide = (loops.settle(links, ring, 1500, 2500, lambda nodes: "", wide=w) for w in (False, True))
+            if ring := _grow(links, ring, 1500, 2500):
+                narrow, wide = (loops.Better(links, 1500, 2500, wide=w).settle(ring) for w in (False, True))
                 more.append(links.worth(wide) - links.worth(narrow))
     assert len(more) > 40 and min(more) > -1e-9 and np.mean(np.array(more) > 0.01) > 0.05
 
@@ -187,7 +215,7 @@ def test_nothing_makes_a_finished_loop_better():
         net = _town(seed, side=4)
         links = _links(net)
         for ring in loops.rings(links)[::4]:
-            nodes = links.nodes(loops.improve(links, ring, low, high))
+            nodes = links.nodes(_climb(links, ring, low, high))
             cost, length, area = _plain(net, nodes)
             for other in _all_changes(net, nodes):
                 sums = _plain(net, other)
@@ -201,25 +229,12 @@ def test_the_best_loop_is_found():
     behind = []
     for seed in range(16):
         net = _town(seed, gaps=0.2)
-        links, beside, best = _links(net), {}, [-np.inf]
-        for a, b in net.pairs:
-            beside.setdefault(a, []).append(b), beside.setdefault(b, []).append(a)
-
-        def go(way, metres):
-            for n in beside[way[-1]]:
-                more = metres + net.length[net.between[way[-1], n]]
-                if more <= 1500 and n == way[0] and len(way) > 2 and more >= 1000:
-                    best[0] = max(best[0], float(loops.worth(*_plain(net, [*way, n]))))
-                elif more <= 1500 and n > way[0] and n not in way:
-                    go([*way, n], more)
-
-        for start in beside:
-            go([start], 0.0)
-        found = [ring for r in loops.rings(links) if (ring := loops.grow(links, r, 1000, 1500))]
+        links, there = _links(net), every_loop(net, 1000, 1500)
+        found = [ring for r in loops.rings(links) if (ring := _grow(links, r, 1000, 1500))]
+        assert bool(found) == bool(there)
         if found:
-            behind.append(best[0] - max(links.worth(ring, hooked=False) for ring in found))
-        else:
-            assert best[0] == -np.inf
+            best = max(float(loops.worth(*_plain(net, nodes))) for nodes in there)
+            behind.append(best - max(links.worth(ring, hooked=False) for ring in found))
     assert len(behind) > 12 and min(behind) > -1e-6 and np.mean(np.array(behind) < 0.02) > 0.9
 
 
@@ -227,7 +242,7 @@ def test_what_stays_on_a_loop():
     """Points to keep, links that are fixed, and points that are shut."""
     net = _town(3, gaps=0)
     links = _links(net)
-    ring = loops.improve(links, loops.rings(links)[5], 900, 1400)
+    ring = _climb(links, loops.rings(links)[5], 900, 1400)
     around = loops._Around(links, ring, {})
     new = loops._Changes(around, ring)
     keep, pair = {ring[1], ring[4]}, frozenset(ring[2:4])
@@ -240,7 +255,7 @@ def test_what_stays_on_a_loop():
             assert fixed[i, j] == (pair in {frozenset(p) for p in zip(other, other[1:])})
     small = loops.rings(links)[0]
     shut = [v for v in np.unique(links.a) if v not in small][:3]
-    larger = loops._climb(links, small, 900, 1400, shut=shut)
+    larger = loops.Better(links, 900, 1400, shut=shut)._climb(small, ruled=False)
     assert not set(shut) & set(larger)
 
 
@@ -255,24 +270,24 @@ def test_a_loop_by_the_rules():
     )  # noqa: E731
     fault = lambda nodes: "too much mud" if share(nodes) > 0.2 else ""  # noqa: E731
     muddy = kept = 0
+    links.judge(fault)
     for ring in loops.rings(links):
-        if not (grown := loops.grow(links, ring, 900, 1600)):
+        if not (grown := _grow(links, ring, 900, 1600)):
             continue
         why = []
-        settled = loops.settle(links, grown, 900, 1600, fault, why=why)
+        settled = loops.Better(links, 900, 1600).settle(grown, why)
         muddy += bool(why)
         if settled:
             kept += 1
             assert not fault(links.nodes(settled)) and 900 <= links.metres(settled) <= 1600
     assert muddy > 5 and kept > 10
-    grown = [links.nodes(r) for ring in loops.rings(links) if (r := loops.grow(links, ring, 900, 1600))]
+    grown = [links.nodes(r) for ring in loops.rings(links) if (r := _grow(links, ring, 900, 1600))]
     corner = max(range(len(net.nodes)), key=lambda v: sum(v in nodes for nodes in grown))  # most of them pass it
     shape = lambda nodes: "goes to the corner" if corner in nodes else ""  # noqa: E731
-    through = [
-        r for ring in loops.rings(links) if (r := loops.grow(links, ring, 900, 1600)) and corner in links.nodes(r)
-    ]
+    through = [r for ring in loops.rings(links) if (r := _grow(links, ring, 900, 1600)) and corner in links.nodes(r)]
+    links.judge(shape)
     assert through and all(
-        s is None or corner not in links.nodes(s) for s in (loops.settle(links, r, 900, 1600, shape) for r in through)
+        s is None or corner not in links.nodes(s) for s in map(loops.Better(links, 900, 1600).settle, through)
     )
 
 
@@ -292,9 +307,7 @@ def test_many_loops_at_once():
         net = _town(seed)
         doors = np.random.default_rng(seed).random(len(net.nodes)) < 0.1
         links = _links(net, doors, {"bad": net.cost > net.length})
-        rings = [
-            ring for low in (400, 700) for r in loops.rings(links) if (ring := loops.grow(links, r, low, low + 300))
-        ]
+        rings = [ring for low in (400, 700) for r in loops.rings(links) if (ring := _grow(links, r, low, low + 300))]
         rings = [*rings, *(ring[::-1] for ring in rings[::2])]
         some = loops.Some(links, rings)
         assert some.length == pytest.approx([links.metres(ring) for ring in rings])
@@ -311,18 +324,55 @@ def test_many_loops_at_once():
         assert some.best(np.full(len(rings), -np.inf), 5) == [] and loops.Some(links, []).best(np.zeros(0), 5) == []
 
 
-def test_what_a_search_remembers():
-    """Rings that grow into each other are followed once, and come out the same as if each were followed alone."""
-    for seed in range(8):
-        links, seen = _links(_town(seed)), {}
-        for ring in loops.rings(links):
-            assert loops.grow(links, ring, 600, 1000, seen=seen) == loops.grow(links, ring, 600, 1000) or (
-                loops.same(loops.grow(links, ring, 600, 1000, seen=seen))
-                == loops.same(loops.grow(links, ring, 600, 1000))
-            )
-        some = np.arange(0, len(links.a), 3)
-        there = {loops.same(ring) for ring in loops.rings(links)}
-        assert {loops.same(ring) for ring in loops.rings(links, some)} <= there
+def test_what_is_remembered_changes_nothing(monkeypatch):
+    """Rings that are followed one after the other, in either order, become the same loops as each by itself, and so they do for several
+    lengths at once. The same for what the rules make of them. Without the land around it in the memory that is not so."""
+    monkeypatch.setattr(loops, "ROOM", 150)  # so little that not all of the town is looked at
+    monkeypatch.setattr(loops, "WIDER", (150, 500))
+    spans, followed = [(600, 1000), (1000, 1500), (1500, 2200)], 0
+    for seed in range(10):
+        net = _town(seed, side=9)
+        bad = net.cost > 1.2 * net.length
+        links, steps = _links(net, dear={"too much mud": bad}), lambda nodes: loops.steps(net, nodes)
+        links.judge(lambda nodes: "too much mud" if net.length[steps(nodes)][bad[steps(nodes)]].sum() > 250 else "")
+        rings, same = loops.rings(links), lambda ring: ring and links.same(ring)
+        views = np.random.default_rng(seed).random(len(net.nodes)) < 0.1
+        more, most = lambda nodes: 0.1 * min(int(views[nodes[1:]].sum()), 5), lambda ring: 0.5  # noqa: E731
+
+        def become(rings, alone):
+            out = {}
+            for ring in rings:
+                if alone:
+                    links.forget()
+                grown = loops.grow(links, ring, spans)
+                fine = [r and loops.Better(links, *span).settle(r) for r, span in zip(grown, spans)]
+                best = [r and loops.Better(links, 600, 2200).polish(r, more, most, 0.5) for r in fine]
+                out[same(ring)] = [same(r) for r in (*grown, *fine, *best)]
+            return out
+
+        alone = become(rings, True)
+        links.forget()
+        assert become(rings, False) == alone, "one after the other"
+        asked = sum(len(some) for some in links.seen.values())
+        links.forget()
+        assert become(rings[::-1], False) == alone, "the other way round"
+        for ring in rings[::5]:
+            links.forget()
+            assert [same(_grow(links, ring, *span)) for span in spans] == alone[same(ring)][:3], "each length by itself"
+        followed += asked
+    assert followed > 1000
+
+
+def test_dead_ends_are_taken_off():
+    """Against taking off one dead end after the other."""
+    for seed in range(20):
+        net = _town(seed, side=7, gaps=0.4)
+        use = np.random.default_rng(seed).random(len(net.ends)) < 0.9
+        left = {e for e in range(len(use)) if use[e]}
+        while dead := [e for e in left if any(sum(v in net.pairs[k] for k in left) == 1 for v in net.pairs[e])]:
+            left.remove(dead[0])
+        assert set(np.flatnonzero(loops.without_dead_ends(net.ends, use, len(net.nodes)))) == left
+    assert not loops.without_dead_ends(net.ends, np.zeros(len(use), bool), len(net.nodes)).any()
 
 
 def test_spots_along_a_line():
@@ -343,22 +393,9 @@ def test_all_loops_of_small_land():
     """Each loop between two lengths once, against another way to count them; none where the land is too large to count."""
     for seed in range(6):
         net = _town(seed, side=4, gaps=0.2)
-        links, beside, there = _links(net), {}, set()
-        for a, b in net.pairs:
-            beside.setdefault(a, []).append(b), beside.setdefault(b, []).append(a)
-
-        def go(way, metres):
-            for n in beside[way[-1]]:
-                more = metres + net.length[net.between[way[-1], n]]
-                if n == way[0] and len(way) > 2 and 500 <= more <= 900:
-                    there.add(frozenset(way))
-                elif n > way[0] and n not in way and more <= 900:
-                    go([*way, n], more)
-
-        for start in beside:
-            go([start], 0.0)
-        found = [frozenset(links.nodes(ring)) for ring in loops.every(links, 500, 900)]
-        assert len(found) == len(set(found)) and set(found) == there
+        there = [frozenset(nodes) for nodes in every_loop(net, 500, 900)]
+        found = [frozenset(links.nodes(ring)) for links in [_links(net)] for ring in loops.every(links, 500, 900)]
+        assert len(found) == len(set(found)) and set(found) == set(there)
     assert loops.every(_links(_town(1, side=12)), 500, 900) == []
 
 

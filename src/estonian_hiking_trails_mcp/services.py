@@ -125,43 +125,29 @@ def heights(box: Box, step: int = 10) -> np.ndarray:
     return np.asarray(tiff, dtype=np.float32)
 
 
+def _wms(layer: str, box: Box, width: int, height: int, kind: str) -> dict:
+    """What a map service is asked. WMS 1.1.1 on purpose: 1.3.0 wants northing first and sends a blank picture otherwise."""
+    size = {"bbox": ",".join(f"{v:.1f}" for v in box), "width": width, "height": height, "format": f"image/{kind}"}
+    return {
+        "service": "WMS",
+        "version": "1.1.1",
+        "request": "GetMap",
+        "layers": layer,
+        "styles": "",
+        "srs": "EPSG:3301",
+    } | size
+
+
 def picture(service: str, layer: str, box: Box, width: int, height: int) -> Image.Image:
-    """A map picture. WMS 1.1.1 on purpose: 1.3.0 wants northing first and sends a blank picture otherwise."""
-    return _image(
-        PICTURES + service,
-        {
-            "service": "WMS",
-            "version": "1.1.1",
-            "request": "GetMap",
-            "layers": layer,
-            "styles": "",
-            "srs": "EPSG:3301",
-            "bbox": ",".join(f"{v:.1f}" for v in box),
-            "width": width,
-            "height": height,
-            "format": "image/jpeg" if service == "fotokaart" else "image/png",
-        },
-    ).convert("RGB")
+    """A map picture."""
+    kind = "jpeg" if service == "fotokaart" else "png"
+    return _image(PICTURES + service, _wms(layer, box, width, height, kind)).convert("RGB")
 
 
 def trees(box: Box, size: int) -> bytes:
     """Heights above the ground (trees, houses) as a PNG with one exact colour for each class of height. A JPEG of it
     would blur the colours. Not drawn at more than 6 m a pixel."""
-    body = get(
-        PICTURES + "fotokaart",
-        {
-            "service": "WMS",
-            "version": "1.1.1",
-            "request": "GetMap",
-            "layers": "nDSM",
-            "styles": "",
-            "srs": "EPSG:3301",
-            "bbox": ",".join(f"{v:.0f}" for v in box),
-            "width": size,
-            "height": size,
-            "format": "image/png",
-        },
-    )
+    body = get(PICTURES + "fotokaart", _wms("nDSM", box, size, size, "png"))
     if not body.startswith(b"\x89PNG"):
         raise ServiceError(f"tree heights: {_reason(body)}")
     return body

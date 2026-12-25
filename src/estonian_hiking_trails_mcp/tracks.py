@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import datetime as dt
 import json
-import xml.etree.ElementTree as ET
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -34,20 +33,15 @@ def read(path: Path) -> list[tuple[str, LineString]]:
     receiver makes while one rests are left out. A file with a fault gives a ValueError that does not repeat what stands
     there: it is the owner's."""
     out = []
-    local = lambda e: e.tag.rsplit("}", 1)[-1]  # noqa: E731
-    try:
-        root = ET.fromstring(path.read_bytes())
-    except (ET.ParseError, LookupError, ValueError):  # a LookupError is an unknown encoding
-        raise ValueError(f"{path.name} is no GPX file that can be read") from None
-    for number, part in enumerate((e for e in root.iter() if local(e) == "trkseg"), 1):
+    parts = (part for _, some in coords.gpx(path, ("trk",)) for part in some)
+    for number, part in enumerate(parts, 1):
         points, times = [], []
-        for p in (e for e in part if local(e) == "trkpt"):
-            when = next((c.text for c in p if local(c) == "time"), None)
+        for lat, lon, when in part:
             try:
-                lat, lon = float(p.get("lat")), float(p.get("lon"))
+                lat, lon = float(lat), float(lon)
                 if not (abs(lat) <= 90 and abs(lon) <= 180):  # nan is neither
                     raise ValueError
-                times.append(dt.datetime.fromisoformat(when.strip()).timestamp() if when else np.nan)
+                times.append(dt.datetime.fromisoformat(when).timestamp() if when else np.nan)
             except (TypeError, ValueError, OverflowError):
                 raise ValueError(
                     f"{path.name}, track part {number}, point {len(points) + 1}: no coordinates, or a time that can't be read"
@@ -151,24 +145,9 @@ def load(file: Path) -> tuple[list[str], np.ndarray]:
 
 
 def _points(lines: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """About every 10 m of each line, evenly from end to end, so that a line and its reverse have the same points: the number
-    of the line, the metres along it, and the direction there."""
-    long = shapely.length(lines)
-    count = np.maximum(1, np.round(long / STEP).astype(int))
-    which = np.repeat(np.arange(len(lines)), count)
-    at = (np.arange(len(which)) - np.repeat(np.cumsum(count) - count, count) + 0.5) * (long / count)[which]
-    return which, at, _direction(lines, which, at, 12)
-
-
-def _direction(lines: np.ndarray, which: np.ndarray, at: np.ndarray, reach: float) -> np.ndarray:
-    ends = [
-        shapely.get_coordinates(
-            shapely.line_interpolate_point(lines[which], np.clip(at + d, 0, shapely.length(lines[which])))
-        )
-        for d in (-reach, reach)
-    ]
-    along = ends[1] - ends[0]
-    return along / np.maximum(np.hypot(*along.T), 1e-6)[:, None]
+    """About every 10 m of each line: the number of the line, the metres along it, and the direction there."""
+    which, at = coords.evenly(lines, STEP, up=np.round)
+    return which, at, coords.heading(lines[which], at, 12)
 
 
 def alongside(lines: np.ndarray, others: np.ndarray, within: float) -> tuple[np.ndarray, ...]:
@@ -188,7 +167,7 @@ def alongside(lines: np.ndarray, others: np.ndarray, within: float) -> tuple[np.
     before -= np.maximum.accumulate(np.where(first, before, 0)) if len(a) else 0  # metres along its own line
     i, k = STRtree(pieces).query(spots, predicate="dwithin", distance=within)
     j, there = line[k], before[k] + shapely.line_locate_point(pieces[k], spots[i])
-    direction = _direction(others, j, there, 8)
+    direction = coords.heading(others[j], there, 8)
     gap = shapely.get_coordinates(spots[i]) - shapely.get_coordinates(shapely.line_interpolate_point(others[j], there))
     tip = (there < 0.1) | (there > shapely.length(others[j]) - 0.1)
     same = np.abs((along[i] * direction).sum(1)) > 0.82  # within 35 degrees

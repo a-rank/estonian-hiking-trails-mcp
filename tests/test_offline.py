@@ -17,11 +17,13 @@ import shapely
 from PIL import Image
 from shapely import STRtree
 from shapely.geometry import LineString, Point, box
+from test_loops import every_loop
 
 from estonian_hiking_trails_mcp import (
     checks,
     coords,
     land,
+    loops,
     output,
     park,
     places,
@@ -252,7 +254,8 @@ def test_woods():
 
 
 def _net(ends, metres, sights):
-    return SimpleNamespace(pairs=ends, metres=metres, sights=sights)
+    between = {pair: e for e, (a, b) in enumerate(ends) for pair in ((a, b), (b, a))}
+    return SimpleNamespace(pairs=ends, metres=metres, sights=sights, between=between)
 
 
 def _grid(points, ends):
@@ -276,26 +279,6 @@ def _grid(points, ends):
         shapely.STRtree(lines),
     )
     return net
-
-
-def _all_loops(net, start, longest):
-    """Every loop through a point that passes no point twice, by trying all of them."""
-    beside, out = {}, set()
-    for a, b in net.pairs:
-        beside.setdefault(a, []).append(b), beside.setdefault(b, []).append(a)
-
-    def go(way, metres):
-        for n in beside[way[-1]]:
-            more = metres + net.metres[net.between[way[-1], n]]
-            if more > longest:
-                continue
-            if n == start and len(way) > 2:
-                out.add(frozenset(net.between[s] for s in zip([*way], [*way[1:], start])))
-            elif n not in way:
-                go([*way, n], more)
-
-    go([start], 0.0)
-    return out
 
 
 @pytest.mark.parametrize(
@@ -501,7 +484,7 @@ def test_blocks():
     g = routes.Graph(net, np.ones(10, bool), net.length)
     assert len(set(g.block[:4])) == 1 and len(set(g.block[5:9])) == 1 and g.block[0] != g.block[5]
     assert g.block[[4, 9]].tolist() == [-1, -1]
-    assert g.ring(400).tolist() == list(range(8)) and g.ring(401).tolist() == []
+    assert sorted(v for some in g.rings(400) for v in some) == list(range(8)) and g.rings(401) == []
 
 
 def test_two_ways_that_share_no_point():
@@ -510,7 +493,7 @@ def test_two_ways_that_share_no_point():
     points = [(0, 0), (100, 0), (200, 0), (300, 0), (100, 150), (200, -150)]
     net = _grid(points, [(0, 1), (1, 2), (2, 3), (0, 5), (5, 2), (1, 4), (4, 3)])
     g = routes.Graph(net, np.ones(7, bool), net.length)
-    one, two = routes._Field(g, 0, 0, 5000, set()).two_ways(3)
+    one, two = routes._Field(g, 0, 5000, set()).two_ways(3)
     assert sorted([one, two]) == [[0, 1, 4, 3], [0, 5, 2, 3]]
 
 
@@ -524,13 +507,15 @@ def test_search_against_all_loops():
         ends = [(k, k + 1) for k in range(25) if k % side < 4] + [(k, k + side) for k in range(20)]
         net = _grid(points, [e for e in ends if rng.random() > 0.15])
         g = routes.Graph(net, np.ones(len(net.ends), bool), net.length)
-        start = int(g.ring(800)[0])
-        every = {w for w in _all_loops(net, start, 1200) if sum(net.metres[e] for e in w) >= 800}
+        start = int(min(some[0] for some in g.rings(800)))
+        every = {frozenset(loops.steps(net, nodes)) for nodes in every_loop(net, 800, 1200) if start in nodes}
         found = {}
-        for nodes in routes._Field(g, start, start, 1200, set()).routes(50, 800, 1200):
+        for nodes in routes._Field(g, start, 1200, set()).routes(50, 800, 1200):
             assert nodes[0] == nodes[-1] == start and len(set(nodes)) == len(nodes) - 1
-            f = routes._figures(net, g.ways(nodes), nodes)
-            found[frozenset(g.ways(nodes))] = 4 * np.pi * f["area"] / f["metres"] ** 2
+            x, y = net.nodes[nodes].T
+            area = abs(np.sum(x[:-1] * y[1:] - x[1:] * y[:-1])) / 2
+            e = loops.steps(net, nodes)
+            found[frozenset(e)] = 4 * np.pi * area / net.length[e].sum() ** 2
         assert set(found) <= every and bool(found) == bool(every)
         rings = [shapely.get_parts(shapely.polygonize([net.lines[e] for e in w]))[0] for w in every]
         if every:
@@ -542,9 +527,13 @@ def test_loops_are_lengthened_where_the_land_is_small():
     """Turning once or twice gives at most the outline of a small net; longer loops wind."""
     points = [(x * 100, y * 100) for y in range(5) for x in range(5)]
     ends = [(k, k + 1) for k in range(25) if k % 5 < 4] + [(k, k + 5) for k in range(20)]
-    g = routes.Graph(net := _grid(points, ends), np.ones(40, bool), np.full(40, 100.0))
-    found = list(routes._Field(g, 0, 0, 2400, set()).routes(30, 2200, 2400))
-    assert found and all(len(set(n)) == len(n) - 1 and 22 <= len(g.ways(n)) <= 24 for n in found), net
+    net = _grid(points, ends)
+    use, cost = np.ones(40, bool), np.full(40, 100.0)
+    g, links = routes.Graph(net, use, cost), loops.Links(net, use, cost, np.zeros(25, bool), also=[0])
+    for shut in ((), (6,), (24, 23)):  # the last points of the way to the start, which the loop has to keep off
+        found = [links.nodes(ring) for ring in routes.through(g, links, 0, 2000, 2400, 30, shut)]
+        assert len(found) >= 6 and all(len(set(n)) == len(n) - 1 and 20 <= len(n) - 1 <= 24 for n in found)
+        assert all(0 in n and not set(shut) & set(n) for n in found), shut
 
 
 def test_meeting_its_own_path():
@@ -598,23 +587,13 @@ def test_a_rectangle_is_one_wherever_it_starts():
 def test_the_longest_stretch_with_no_path():
     metres = np.array([100.0, 50, 70, 30, 200])
     on = lambda *k: np.isin(np.arange(5), k)  # noqa: E731
-    assert routes._longest_run(on(), metres, True) == 0
-    assert routes._longest_run(on(1, 2, 4), metres, True) == 200
-    assert routes._longest_run(on(0, 1, 4), metres, True) == 350, "over the start of a loop"
-    assert routes._longest_run(on(0, 1, 4), metres, False) == 200
-    assert routes._longest_run(on(0, 1, 2, 3, 4), metres, True) == 450
-    assert routes._longest_run(on(0, 1, 4), metres, True, on(0, 1, 2, 4)) == 350, "all of it is so"
-    assert routes._longest_run(on(0, 1, 3), metres, False, on(0, 3)) == metres[3], "of the other stretch not all"
-    assert routes._longest_run(on(1, 2), metres, True, on(1)) == 0
-
-
-def test_small_spurs_are_cut():
-    """0-1-2 goes 90 m round a corner that the edge 0-2 cuts in 50 m; 2-3-4-5-2 is too long to be a spur."""
-    net = _grid([(0, 0), (20, 40), (50, 0), (300, 0), (300, 300)], [(0, 1), (1, 2), (0, 2), (2, 3), (3, 4), (2, 4)])
-    use = np.ones(6, bool)
-    assert routes._straight_on(routes.Graph(net, use, net.length), [0, 1, 2, 3, 4]) == [0, 2, 3, 4]
-    use[2] = False  # a road through a yard: the way round it stays
-    assert routes._straight_on(routes.Graph(net, use, net.length), [0, 1, 2, 3, 4]) == [0, 1, 2, 3, 4]
+    assert routes._longest_run(on(), metres) == 0
+    assert routes._longest_run(on(1, 2, 4), metres) == 200
+    assert routes._longest_run(on(0, 1, 4), metres) == 350, "over the start of a loop"
+    assert routes._longest_run(on(0, 1, 2, 3, 4), metres) == 450
+    assert routes._longest_run(on(0, 1, 4), metres, on(0, 1, 2, 4)) == 350, "all of it is so"
+    assert routes._longest_run(on(0, 1, 3), metres, on(0, 3)) == metres[3], "of the other stretch not all"
+    assert routes._longest_run(on(1, 2), metres, on(1)) == 0
 
 
 def test_slopes(monkeypatch):
@@ -627,17 +606,20 @@ def test_slopes(monkeypatch):
 def test_tidy_drops_side_trips_but_not_sights():
     #  0 -0- 1 -1- 2 -2- 3, and a dead end 1 -3- 4
     net = _net([(0, 1), (1, 2), (2, 3), (1, 4)], [100, 100, 100, 100], [(), (), (), ()])
-    assert routes.tidy(net, [0, 3, 3, 1, 2], 0, side=1000) == [0, 1, 2]
-    assert routes.tidy(net, [0, 3, 3, 1, 2], 0, side=150) == [0, 3, 3, 1, 2], "longer than the limit"
+    whole, main = [0, 1, 4, 1, 2, 3], [0, 1, 2, 3]
+    assert routes.tidy(net, whole, side=1000) == main
+    assert routes.tidy(net, whole, side=150) == whole, "longer than the limit"
     net.sights[3] = (7,)
-    assert routes.tidy(net, [0, 3, 3, 1, 2], 0, side=1000) == [0, 3, 3, 1, 2], "there is a sight"
+    assert routes.tidy(net, whole, side=1000) == whole, "there is a sight"
     net.sights[1] = (7,)
-    assert routes.tidy(net, [0, 3, 3, 1, 2], 0, side=1000) == [0, 1, 2], "the sight is seen from the main way too"
+    assert routes.tidy(net, whole, side=1000) == main, "the sight is seen from the main way too"
+    net = _net([(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)], [80, 60, 30, 30, 30, 60], [()] * 6)
+    assert routes.tidy(net, [0, 1, 2, 0, 2, 1, 3, 0], side=150) == [0, 1, 3, 0], "one trip in another: some of it stays"
 
 
 def test_tidy_keeps_the_loop_itself():
     net = _net([(0, 1), (1, 2), (2, 0)], [500, 500, 500], [(), (), ()])
-    assert routes.tidy(net, [0, 1, 2], 0, side=1000) == [0, 1, 2]
+    assert routes.tidy(net, [0, 1, 2, 0], side=1000) == [0, 1, 2, 0]
 
 
 def test_reading_gpx(tmp_path):
@@ -956,20 +938,19 @@ def test_hooks_at_the_end_of_a_ridge():
 
 
 def test_jumps_over_ditches():
-    many = [routes._jumps(at, 420.0, True) for at in ([], [50.0], [105.0, 115.0], [50.0, 170.0], [50.0, 170.0, 370.0])]
+    many = [routes._jumps(at, 420.0) for at in ([], [50.0], [105.0, 115.0], [50.0, 170.0], [50.0, 170.0, 370.0])]
     assert many == [0, 1, 1, 2, 3]
-    assert routes._jumps([2.0, 415.0], 420.0, True) == 1, "the same ditch at the start and the end"
-    assert routes._jumps([2.0, 415.0], 420.0, False) == 2
-    assert [routes._jumps([gap * k for k in range(4)], 6000.0, True) for gap in (40, 26, 24, 8)] == [4, 4, 2, 1]
+    assert routes._jumps([2.0, 415.0], 420.0) == 1, "the same ditch at the start and the end"
+    assert [routes._jumps([gap * k for k in range(4)], 6000.0) for gap in (40, 26, 24, 8)] == [4, 4, 2, 1]
 
 
 def test_two_ditches_on_one_way_are_two_jumps():
     """Each is counted where it lies, whichever way one walks: 51 m apart is not one jump."""
     net = _grid([(0, 0), (100, 0), (200, 0)], [(0, 1), (2, 1)])
-    net.ford, net.fords = np.array([2, 2]), [(20.0, 71.0), (10.0,)]
-    for nodes, edges, at in (([0, 1, 2], [0, 1], [20, 71, 190]), ([2, 1, 0], [1, 0], [10, 129, 180])):
-        assert sorted(routes._fords(net, edges, nodes, net.length[edges])) == pytest.approx(at)
-        assert routes._figures(net, edges, nodes)["jumps"] == 3
+    net.ford, net.fords, net.grounds = np.array([2, 2]), [(20.0, 71.0), (10.0,)], np.zeros((2, 7))
+    for nodes, at in (([0, 1, 2], [20, 71, 190]), ([2, 1, 0], [10, 129, 180])):
+        found = routes.Facts(net, nodes).fords
+        assert sorted(found) == pytest.approx(at) and routes._jumps(found, 1000.0) == 3
 
 
 def test_side_slopes(monkeypatch):
@@ -1101,29 +1082,20 @@ def test_reading_a_gpx_file(tmp_path, parts, length):
         assert checks.from_gpx(str(file)).line.length == pytest.approx(length, abs=2)
 
 
-def test_a_layer_with_missing_shapes_is_refused(monkeypatch, tmp_path):
-    """One ban zone without its shape would be a zone that nobody is told about."""
-    monkeypatch.setattr(park, "DATA", tmp_path)
-    ring = [[6e5, 6.6e6], [6e5, 6.61e6], [6.1e5, 6.6e6], [6e5, 6.6e6]]
-    shape = {"type": "Polygon", "coordinates": [ring]}
-    good = {"id": 1, "tyyp": "x", "aeg": "01.02-30.06 keeld", "tapsustus": ""}
-    all_of = lambda n: [{"id": str(i), "geometry": shape, "properties": good} for i in range(n)]  # noqa: E731
-    for spoil, words in (
-        (lambda f: f[3].update(geometry=None), "1 of 16 features came without a proper shape"),
-        (lambda f: f[3].update(geometry={"type": "Point", "coordinates": [6e5, 6.6e6]}), "without a proper shape"),
-        (lambda f: f[3].update(geometry={"type": "LineString", "coordinates": ring}), "without a proper shape"),
-        (lambda f: f[3].update(properties={"id": 1}), "seasons"),
-        (lambda f: None, ""),
-    ):
-        found = all_of(16)
-        spoil(found)
-        monkeypatch.setattr(services, "features", lambda *a: found)
-        if words:
-            with pytest.raises(services.ServiceError, match=words):
-                park._download("bans", 16)
-            assert not (tmp_path / "layers" / "bans.geojson").exists(), "the old copy stays"
-        else:
-            assert park._download("bans", 16) == 16
+def test_only_the_tracks_of_a_gpx_file_count(tmp_path):
+    """Not what a program has put into its extensions, however long that is. And a way on to a stop, as files of before 2026-12-25 have it,
+    is a part of the route, so that the check tells what lies on it."""
+    track = lambda tag, *some: "".join(f'<{tag} lat="{a}" lon="{o}"/>' for a, o in some)  # noqa: E731
+    way = lambda name, *some: f"<trk><name>{name}</name><trkseg>{track('trkpt', *some)}</trkseg></trk>"  # noqa: E731
+    more = f'<extensions><x:trk xmlns:x="urn:x"><x:trkseg>{track("x:trkpt", (59.5, 25.6), (59.6, 25.6))}</x:trkseg></x:trk></extensions>'
+    file = tmp_path / "x.gpx"
+    file.write_text(f"<gpx>{way('Mine', (59.5, 25.7), (59.503, 25.7))}{more}</gpx>")
+    route = checks.from_gpx(str(file))
+    assert route.name == "Mine" and route.line.length == pytest.approx(334, abs=2)
+    ways = way("Mine", (59.5, 25.7), (59.503, 25.7)) + way("Way from the end to Seal", (59.503, 25.7), (59.51, 25.7))
+    file.write_text(f"<gpx>{way('Way to the start from Siin', (59.49, 25.7), (59.5, 25.7))}{ways}</gpx>")
+    route = checks.from_gpx(str(file))
+    assert route.name == "Mine" and route.line.length == pytest.approx(1114, abs=5) and route.access["place"] == "Siin"
 
 
 def test_a_server_that_repeats_a_page(monkeypatch):
@@ -1325,7 +1297,7 @@ def test_the_car_belongs_to_a_route(monkeypatch, tmp_path):
     monkeypatch.setattr(routes, "DATA", tmp_path)
     line = LineString([(610_000, 6_600_000), (611_000, 6_600_000)])
     plain, *cars = (
-        routes.save(routes.Route("", "x", ["x"], line, access, None, car)).id
+        routes.save(routes.Route("", "x", ["x"], line, access, car)).id
         for access, car in ((None, None), (None, (1.0, 2.0)), ({"place": "a", "points": [(1, 2)]}, (1.0, 2.0)))
     )
     assert len({plain, *cars}) == 3 and routes.read(plain).car is None
@@ -1452,7 +1424,9 @@ def test_an_own_track_is_no_dotted_path():
     net = _grid([(0, 0), (100, 0), (200, 0)], [(0, 1), (1, 2)])
     net.way = np.array([park.WAY_NAMES.index("own track"), 0])
     net.walked = np.array(["2024-05-04", "2024-05-04"])
-    assert routes._figures(net, [0, 1], [0, 1, 2])["soft"] == 0.5 and "own track" not in park.WILD
+    net.surfaced = net.alone = np.zeros(2, bool)
+    net.marked, net.sure = np.zeros(2), np.full(2, 2)
+    assert routes.Facts(net, [0, 1, 2]).on.soft == 100 and "own track" not in park.WILD
     assert park.WAYS["own track"] >= park.WAYS["earth road"]
 
 
@@ -1534,10 +1508,10 @@ def test_two_ditches_28_m_apart_are_two():
         (30, 40),
         (10, 34, 36, 60, 62),
         (),
-    ):  # the search counts as the check does
+    ):  # the search counts as the check does, on a loop whose other side is dry
         some = [([(x, -9), (x, 9)], ("ditch", 2)) for x in spots]
         count, found = checks._streams(_small_park(streams=some), LineString([(0, 0), (90, 0)]))
-        assert count == len(found) == routes._jumps(list(spots), 90.0, False), spots
+        assert count == len(found) == routes._jumps(list(spots), 500.0), spots
     ditches[1] = ([(36, -9), (36, 9)], ("ditch", 2))
     count, found = checks._streams(_small_park(streams=ditches), LineString([(0, 0), (90, 0)]))
     assert count == len(found) == 1, "one jump gets over two that meet, and it is told as one"
@@ -1734,17 +1708,6 @@ def test_loose_ends_know_which_way_they_lead_on():
     roads, joints = [LineString([(0, 0), (100, 0)])], []
     park._add_ways(np.array([LineString([(50, 20), (50, 200)])]), roads, {}, beside=4, joints=joints)
     assert [round(w.length) for w in roads] == [100, 180] and [round(j.length) for j in joints] == [20]
-
-
-def test_coordinates_written_in_two_ways_are_one_place(monkeypatch):
-    """Start and end are the same spot: a loop, however the comma is set."""
-    asked = []
-    monkeypatch.setattr(server.parks, "load", lambda: SimpleNamespace(places=[], date="2026-12-22"))
-    monkeypatch.setattr(server.places, "part", lambda *a: None)
-    monkeypatch.setattr(server.routes, "search", lambda park, day, begin, last, *a, **k: asked.append(last) or ([], ""))
-    server.search_routes(3, 10, start="59.56929,25.58549", end="59.56929, 25.58549")
-    server.search_routes(3, 10, start="59.56929,25.58549", end="59.57929, 25.58549")
-    assert asked[0] is None and asked[1].kind == "point"
 
 
 def test_a_tall_map_lies_right(monkeypatch):

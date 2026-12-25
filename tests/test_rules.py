@@ -1,9 +1,13 @@
 """What could get worse without anybody noticing, on made-up land where all is known: the owner's rules one by one, what a good loop is,
 whether a search offers as many and as good loops as before, and what a loop that the owner likes keeps. Offline."""
 
+import contextlib
 import datetime as dt
 import functools
+import gc
 import itertools
+import weakref
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -50,7 +54,6 @@ def _land(ways, zones=(), piece=100):
     )  # fmt: skip
     here.facts = {k: np.array(v) for k, v in said.items() if k not in ("fords", "sights")}
     here.sights = said["sights"]
-    routes._graphs.clear()  # it is known by the number of the park in memory, which another made-up one may have had
     return here
 
 
@@ -60,7 +63,7 @@ PRICE = {"path": 1.0, "earth road": 1.1, "own track": 1.2, "forest ride": 1.35, 
 
 
 def _prices(here):
-    """What each piece of way costs, in metres of path that are as good: as README says it."""
+    """What each piece of way costs, in metres of path that are as good: written down once more, apart from the program."""
     f, metres = here.facts, shapely.length(here.network.lines)
     kind, wild = f["way"], np.isin(f["way"], park.WILD)
     hard = np.isin(kind, ["gravel road", "paved road", "public road", "main road"])
@@ -125,7 +128,7 @@ def _score(here, price, nodes, way=0.0, away=0.0, hooks=True):
     land = abs(np.sum(x[:-1] * y[1:] - x[1:] * y[:-1])) / 2
     good = 0.7 * np.log(4 * np.pi * land / whole**2) - 2 * np.log(price[e].sum() / whole) + 0.5 * np.log(whole / 1000)
     good += 0.15 * (here.asphalt[nodes] <= 100).any()
-    good -= 1.5 * _hooks(routes.line_of(net, e, nodes[0])) if hooks else 0
+    good -= 1.5 * _hooks(routes.line_of(net, nodes)) if hooks else 0
     sights = min(len({k for piece in e for k in here.sights[piece]}), 8)
     corners = max(_right_angles(at, whole) - 0.3, 0)
     return 2 + 2 * good + 0.12 * sights - 2 * corners - 1.5 * way / 1000 - away / 1000
@@ -223,10 +226,7 @@ def _loop_of(points, *said):
 
 def _wrong(net, nodes, rules):
     """What is wrong with a loop, which does not depend on where it begins nor on the way round."""
-    told = {
-        rules.fault(net, some, [net.between[pair] for pair in zip(some, some[1:])])
-        for some in (nodes, nodes[::-1], [*nodes[77:-1], *nodes[:78]])
-    }
+    told = {rules.fault(net, some) for some in (nodes, nodes[::-1], [*nodes[77:-1], *nodes[:78]])}
     assert len(told) == 1, told
     return told.pop()
 
@@ -283,6 +283,29 @@ def test_other_ground_that_is_allowed():
         ([(0, 37, OPEN)], OTHER),
     ):
         assert _wrong(*_loop_of(_circle(), *said), routes.Rules(more=900.0)) == wrong, said
+
+
+def test_what_is_just_at_a_limit():
+    """A quarter of it on marked trails, to the last digit: the quick look by the links adds up in another order, and must not refuse what
+    the rules allow."""
+    refused = 0
+    for n in range(120, 200, 4):
+        net, nodes = _loop_of(_circle(24.0 * n, n), (0, n // 4, TRAIL))
+        links = loops.Links(
+            net,
+            np.ones(len(net.lines), bool),
+            net.length,
+            np.zeros(len(net.nodes), bool),
+            grounds=routes.grounds(net),
+            also=nodes[::7],
+        )
+        routes.Rules().judge(links)
+        ring = links.ring(nodes)
+        assert not (links.broken(ring) and not links.fault(ring)), n
+        refused += bool(
+            routes.Rules().over(routes.Ground(*links.on[loops.steps(links, ring)].sum(0).tolist()))
+        ) and not links.fault(ring)
+    assert refused, "without the margin one of these is refused"
 
 
 def test_a_loop_beside_others():
@@ -345,25 +368,25 @@ def test_shapes_that_the_owner_does_not_want():
 
 
 WAYS = [  # what a way is like, and whether a route may use it: through points that one chooses, on the way to the start, in a loop, in one
-    # on mapped ways only, on forest ways alone, and on all ways to an end
-    ({}, "yes yes yes yes yes yes"),
-    ({"way": "forest ride"}, "yes yes yes yes yes yes"),
-    ({"way": "forest ride", "behind": True}, "no no no no no no"),  # behind a house
-    ({"way": "forest ride", "field": 1.0, "official": False}, "no no no no no no"),  # the clearing ends at a field
-    ({"field": 1.0, "forest": 0.0, "official": False, "alone": True}, "no no no no no no"),  # it may be ploughed by now
-    ({"field": 1.0, "forest": 0.0}, "yes yes yes yes no yes"),  # a path of the official map
-    ({"forest": 0.0}, "yes yes yes yes no yes"),  # past houses
-    ({"forest": 0.0, "official": False, "alone": True}, "yes yes no no no yes"),  # that only OpenStreetMap knows
-    ({"way": "gravel road"}, "yes yes yes yes no yes"),  # for a short stretch
-    ({"way": "earth road", "hard": 1.0}, "yes yes yes yes no yes"),  # gravel by now
-    ({"way": "public road"}, "yes yes no no no no"),  # a numbered state road
-    ({"way": "river bank"}, "yes no yes no yes yes"),
-    ({"way": "no path"}, "yes no yes no yes yes"),
-    ({"way": "forest ride", "linked": True}, "yes yes yes no yes yes"),  # the map breaks it off there
-    ({"way": "forest ride", "linked": True, "walked": "2025-05-01"}, "yes yes yes yes yes yes"),
-    ({"ford": 4, "fords": (10.0,)}, "yes no no no no no"),  # a river with no bridge
-    ({"island": True}, "yes yes no no no no"),
-    ({"zones": 2}, "yes yes yes yes yes yes"),  # the user decides about closed zones
+    # on mapped ways only, and on forest ways alone
+    ({}, "yes yes yes yes yes"),
+    ({"way": "forest ride"}, "yes yes yes yes yes"),
+    ({"way": "forest ride", "behind": True}, "no no no no no"),  # behind a house
+    ({"way": "forest ride", "field": 1.0, "official": False}, "no no no no no"),  # the clearing ends at a field
+    ({"field": 1.0, "forest": 0.0, "official": False, "alone": True}, "no no no no no"),  # it may be ploughed by now
+    ({"field": 1.0, "forest": 0.0}, "yes yes yes yes no"),  # a path of the official map
+    ({"forest": 0.0}, "yes yes yes yes no"),  # past houses
+    ({"forest": 0.0, "official": False, "alone": True}, "yes yes no no no"),  # that only OpenStreetMap knows
+    ({"way": "gravel road"}, "yes yes yes yes no"),  # for a short stretch
+    ({"way": "earth road", "hard": 1.0}, "yes yes yes yes no"),  # gravel by now
+    ({"way": "public road"}, "yes yes no no no"),  # a numbered state road
+    ({"way": "river bank"}, "yes no yes no yes"),
+    ({"way": "no path"}, "yes no yes no yes"),
+    ({"way": "forest ride", "linked": True}, "yes yes yes no yes"),  # the map breaks it off there
+    ({"way": "forest ride", "linked": True, "walked": "2025-05-01"}, "yes yes yes yes yes"),
+    ({"ford": 4, "fords": (10.0,)}, "yes no no no no"),  # a river with no bridge
+    ({"island": True}, "yes yes no no no"),
+    ({"zones": 2}, "yes yes yes yes yes"),  # the user decides about closed zones
 ]
 
 
@@ -372,19 +395,38 @@ def test_which_ways_a_route_may_use():
     alone = [([(X + 500 * k, Y), (X + 500 * k, Y + 90)], facts) for k, (facts, _) in enumerate(WAYS)]
     here = _land([*alone, ([(X, Y + 5000), (X, Y + 5090)], {}), ([(X + 5000, Y + 90), (X + 5090, Y + 90)], {})])
     here.outline = box(X - 50, Y - 50, X + 10000, Y + 500)
-    kinds = ("any", {}), ("access", {}), ("search", {}), ("search", {"wild": False}), ("forest", {}), ("mixed", {})
+    kinds = ("any", {}), ("access", {}), ("search", {}), ("search", {"wild": False}), ("forest", {})
     may = lambda k, shut=0: ["yes" if routes.graph(here, shut, w, **more).use[k] else "no" for w, more in kinds]  # noqa: E731
     for k, (facts, allowed) in enumerate(WAYS):
         assert may(k) == allowed.split(), facts
     for k in (len(WAYS), len(WAYS) + 1):
-        assert may(k) == "yes yes no no no no".split(), "beyond the park, or up to a state road"
-    state, zone = (
-        next(k for k, (facts, _) in enumerate(WAYS) if name in facts.values()) for name in ("public road", 2)
-    )
-    assert routes.graph(here, 0, "mixed", over=True).use[state]
-    assert may(zone, shut=2) == ["no"] * 6 and may(zone) == ["yes"] * 6, (
+        assert may(k) == "yes yes no no no".split(), "beyond the park, or up to a state road"
+    zone = next(k for k, (facts, _) in enumerate(WAYS) if "zones" in facts)
+    assert may(zone, shut=2) == ["no"] * 5 and may(zone) == ["yes"] * 5, (
         "closed zones are left out if that is asked for, and only then"
     )
+
+
+def test_the_ways_of_a_search_are_kept_with_the_park():
+    """The next question gets them at once. Few are kept at a time, one part of the park among them, and none longer than the map itself."""
+    ring = [(ARC["inner", k], {}) for k in range(12)]
+    here, other = _land(ring), _land(ring)
+    g = routes.graph(here, 0, "search")
+    assert routes.graph(here, None, "search") is g and routes.graph(other, 0, "search") is not g
+    assert len({id(routes.graph(here, *v)) for v in ((0, "any"), (0, "search"), (1, "search"))}) == 3
+    there = [coords.Bounds(unit="between A and A", shape=box(X - r, Y - r, X + r, Y + r)) for r in (1500, 1501)]
+    assert routes.graph(here, 0, "search", there[0]) is not routes.graph(here, 0, "search", there[1]), "not by its name"
+    middle = coords.lat_lon(X, Y)[1]
+    west, east = (routes.graph(here, 0, "search", coords.Bounds(**{side: middle})) for side in ("east", "west"))
+    assert west is not east and east is routes.graph(here, 0, "search", coords.Bounds(west=middle))
+    assert routes.graph(here, 0, "search") is g, "that of the whole park is still there"
+    for shut in range(20):
+        routes.graph(here, shut, "search")
+    assert len(vars(here)["graphs"]) <= 5
+    gone = [weakref.ref(one) for one in (here, here.network, g, east, *vars(here)["graphs"].values())]
+    del here, g, west, east
+    gc.collect()
+    assert [ref() for ref in gone] == [None] * len(gone)
 
 
 # ------------------------------------------------------------------------------------- a loop that the owner likes
@@ -436,7 +478,7 @@ def _led(wishes, *out, low=5000, high=9000, liked=True, **more):
     nodes = mend.mend(here, _round_the_wheel(*out), wishes, low, high, liked, **more)
     if not nodes:
         return None, None
-    line = routes.line_of(here.network, [here.network.between[pair] for pair in zip(nodes, nodes[1:])], nodes[0])
+    line = routes.line_of(here.network, nodes)
     return [k for k in range(12) if line.distance(Point(ARC["inner", k][3])) > 1], line
 
 
@@ -514,7 +556,7 @@ def test_a_good_loop_on_a_renewed_map():
         ways += [(ARC["outer", k], {}) for k in (3, 8)] + [([_at(k, INNER), _at(k, OUTER)], {}) for k in (3, 4, 8, 9)]
         here = _land([*ways, ([_at(0, 3000), _at(0, 3300)], {"way": "paved road"})])
         nodes = mend.mend(here, _round_the_wheel(), mend.Wishes(**wishes), 5000, 9000, True, hard=hard)
-        line = routes.line_of(here.network, [here.network.between[pair] for pair in zip(nodes, nodes[1:])], nodes[0])
+        line = routes.line_of(here.network, nodes)
         return [k for k in range(12) if line.distance(Point(ARC["inner", k][3])) > 1]
 
     assert led({}) == [] and led(GRAVEL) == led(IDLE) == led(river) == [3]
@@ -526,6 +568,8 @@ def test_a_good_loop_on_a_renewed_map():
 def test_a_refused_loop_does_not_come_back_with_a_small_detour():
     """A square with sides of 1 km, that goes 100 m out for 200 m of its way: nine tenths of it are the same."""
     square = [(0, 0), (1000, 0), (1000, 1000), (0, 1000), (0, 0)]
+    moved = LineString([(1, 1), (999, 1), (999, 999), (1, 999), (1, 1)])
+    assert review._alike(moved, [LineString(square)]), "nor if a newer map has it a metre farther in"
     detour = LineString([*square[:3], (600, 1000), (600, 1100), (400, 1100), (400, 1000), *square[3:]])
     half = LineString([*square[:3], (700, 1000), (700, 500), (0, 500), (0, 0)])
     assert review._alike(detour, [LineString(square)]) and not review._alike(half, [LineString(square)])
@@ -560,9 +604,7 @@ def test_how_much_of_a_loop_has_to_be_left():
     here, away = _land(ways), mend.Wishes(away=[ARC["inner", 6][3]])
     for liked in (True, False):
         nodes = mend.mend(here, _round_the_wheel(), away, 5000, 9000, liked)
-        line = nodes and routes.line_of(
-            here.network, [here.network.between[p] for p in zip(nodes, nodes[1:])], nodes[0]
-        )
+        line = nodes and routes.line_of(here.network, nodes)
         assert not line or mend.left(_round_the_wheel(), line) > 1 / 3
 
 
@@ -583,7 +625,7 @@ def test_whether_a_wish_is_met():
 
 
 def test_a_saved_route_comes_back_as_it_was(monkeypatch, tmp_path):
-    """With the ways from and to the stops, and by the name that it always had: the owner's remarks and wishes go by that name."""
+    """With the way from the stop, and by the name that it always had: the owner's remarks and wishes go by that name."""
     monkeypatch.setattr(routes, "DATA", tmp_path)
     line = LineString([(X + 0.123, Y + 0.456), (X + 900, Y), (X + 900.26, Y + 700.51), (X + 0.123, Y + 0.456)])
     there = {
@@ -592,30 +634,18 @@ def test_a_saved_route_comes_back_as_it_was(monkeypatch, tmp_path):
         "off_forest_ways": 20,
         "points": [[X - 120.0, Y], [X + 0.1, Y + 0.5]],
     }
-    back = {"place": "bus stop Seal", "metres": 90, "off_forest_ways": 0, "points": [[X + 0.1, Y + 0.5], [X, Y - 90.0]]}
-    whole = routes.Route(
-        "", "Kolgaküla loop by Kivi", ["Kolgaküla", "Kivi", "Kolgaküla"], line, there, back, (X - 120.0, Y)
-    )
+    whole = routes.Route("", "Kolgaküla loop by Kivi", ["Kolgaküla", "Kivi", "Kolgaküla"], line, there, (X - 120.0, Y))
     names = []
     for one in (
         whole,
-        routes.replace(whole, car=None),
-        routes.replace(whole, leave=None),
-        routes.replace(whole, access=None, leave=None, car=None),
+        *(routes.replace(whole, **{k: None for k in some}) for some in (["car"], ["access"], ["access", "car"])),
     ):
         saved = routes.save(one)
         read = routes.read(saved.id)
-        assert (read.name, read.via, read.access, read.leave, read.car) == (
-            one.name,
-            one.via,
-            one.access,
-            one.leave,
-            one.car,
-        )
+        assert (read.name, read.via, read.access, read.car) == (one.name, one.via, one.access, one.car)
         assert read.line.equals(saved.line) and read.line.hausdorff_distance(line) < 0.01 and read.is_loop
         names.append(saved.id)
-    assert len(set(names)) == 4, "from another stop it is another route"
-    assert names[0] == "kolgakula-3km-64b9a", "as on 2026-12-24"
+    assert names == ["kolgakula-3km-" + mark for mark in ("8d772", "aee67", "7d3ca", "0b3bb")], "as on 2026-12-24"
 
 
 def test_the_way_to_the_start_runs_along_a_loop():
@@ -662,7 +692,7 @@ def test_the_way_to_the_start_keeps_out_of_closed_zones_too():
     """If the user wants none; else it takes the shorter way."""
     here, start = _one_ring()
     for avoid, metres in ((False, 300), (True, 677)):
-        found, tried = routes.search(here, None, start, None, 5, 7, 0.25, 0, 1, avoid_closed=avoid, store=False)
+        found, tried = routes.search(here, None, start, 5, 7, 0.25, 0, 1, avoid_closed=avoid, store=False)
         assert [(r.access["metres"], round(r.line.length, -2)) for r in found] == [(metres, 6000)], tried
 
 
@@ -673,7 +703,7 @@ def test_a_better_way_that_runs_along_the_way_to_the_start(monkeypatch):
     ways += [(ARC["outer", 1], {"sights": tuple(range(1, 9))}), ([_at(0, INNER), (x, y)], {})]
     here = _land([*ways, ([_at(0, 3000), _at(0, 3300)], {"way": "paved road"})])
     stop = park.Place("Peatus", "bus stop", "bus stop", x, y)
-    found, tried = routes.search(here, None, [stop], None, 5, 8, 0.25, 0, 1, store=False)
+    found, tried = routes.search(here, None, [stop], 5, 8, 0.25, 0, 1, store=False)
     assert [round(r.line.length, -1) for r in found] == [round(_round_the_wheel().length, -1)], tried
 
 
@@ -683,7 +713,7 @@ def test_km_of_other_ground_that_the_user_allows():
         [(ARC["inner", k], IDLE if k == 3 else {}) for k in range(12)]
         + [([_at(0, 3000), _at(0, 3300)], {"way": "paved road"})]
     )
-    many = [len(routes.search(here, None, [], None, 5, 7, 0.25, km, 1, store=False)[0]) for km in (0, 0.4, 0.5, 2)]
+    many = [len(routes.search(here, None, [], 5, 7, 0.25, km, 1, store=False)[0]) for km in (0, 0.4, 0.5, 2)]
     assert many == [0, 0, 1, 1]
 
 
@@ -691,7 +721,7 @@ def test_the_answer_says_why_nothing_fits():
     """So that the agent relaxes the right limit."""
     for said, why in ((TRAIL, MARKED), (DOUBT, ONE_MAP), (BANK, SOFT)):
         here, start = _one_ring(**said)
-        found, tried = routes.search(here, None, start, None, 5, 7, 0.25, 0, 1, store=False)
+        found, tried = routes.search(here, None, start, 5, 7, 0.25, 0, 1, store=False)
         assert not found and "dropped: " in tried and tried.endswith(why)
 
 
@@ -739,12 +769,12 @@ def test_ways_through_points(monkeypatch, tmp_path):
 
 @functools.cache
 def _asked(seed, low, high, count, near=None, start=None, **limits):
-    """A search on a made-up country: the country, what its ways cost by README, the loops that it offers, and the points of each."""
+    """A search on a made-up country: the country, what its ways cost by `_prices`, the loops that it offers, and the points of each."""
     here = _country(seed)
     place = lambda at: park.Place("here", "point", "point", X + at[0], Y + at[1])  # noqa: E731
     found, tried = routes.search(
-        here, None, [place(start)] if start else [], None, low, high, limits.pop("marked", 0.25), 0, count, max_doubt=limits.pop("doubt", 0.25),
-        min_soft=limits.pop("soft", 0.5), max_free=limits.pop("free", 0.15), near=near and place(near), store=False,
+        here, None, [place(start)] if start else [], low, high, limits.pop("marked", 0.25), 0, count, max_doubt=limits.pop("doubt", 0.25),
+        min_soft=limits.pop("soft", 0.5), near=near and place(near), store=False,
     )  # fmt: skip
     return here, _prices(here), found, [_points(here, r.line) for r in found], tried
 
@@ -789,7 +819,7 @@ def _worth(asked, more, r, nodes, here, price, hooks=True):
 
 
 def test_what_a_good_loop_is():
-    """The prices of all ways, and the score by which loops are chosen and made better, are those of README.
+    """The prices of all ways, and the score by which loops are chosen and made better, are those written down here.
     Counted anew from what the land is made of: a weight that changes makes the loops worse, and nothing else would tell."""
     for seed in (1, 2):
         here = _country(seed)
@@ -821,9 +851,7 @@ def test_no_offered_loop_has_a_detour():
                 if any(metres(mine & v) > 0.5 * min(metres(mine), metres(v)) for v in sets[:k] + sets[k + 1 :]):
                     continue
                 if _worth(asked, more, None, other, here, price) > now:
-                    assert routes.Rules().fault(
-                        net, other, [net.between[pair] for pair in itertools.pairwise(other)]
-                    ), (r.name, k)
+                    assert routes.Rules().fault(net, other), (r.name, k)
             assert tried > 100
 
 
@@ -836,7 +864,7 @@ def test_the_best_loop_comes_first(monkeypatch):
         return one._replace(value=one.value + 9 * (len(seen) == 3))
 
     monkeypatch.setattr(routes._Loops, "polished", last_look)
-    found, _ = routes.search(_country(1), None, [], None, 5, 9, 0.25, 0, 3, store=False)
+    found, _ = routes.search(_country(1), None, [], 5, 9, 0.25, 0, 3, store=False)
     assert [r.score for r in found] == [seen[k].found.score for k in (2, 0, 1)]
 
 
@@ -853,12 +881,13 @@ def test_loops_grown_from_small_rings():
     """How the page finds its loops: around small rings of ways, larger and larger, and then by the rules. There is no chance in this, so the
     numbers are just those of 2026-12-25; if it gets better, raise them."""
     for seed, many, least in ((2, 13, 14.43), (3, 11, 10.37)):
-        here, seen, worth = _country(seed), {}, {}
-        net, g, rules, price = here.network, routes.graph(here, 0, "search"), routes.Rules(), _prices(here)
+        here, worth = _country(seed), {}
+        g, price = routes.graph(here, 0, "search"), _prices(here)
         links = routes.as_links(here, g.use, g.cost)
+        routes.Rules().judge(links)
         for ring in loops.rings(links)[::4]:
-            if ring := loops.grow(links, ring, 5000, 7000, seen=seen):
-                if ring := loops.settle(links, ring, 5000, 7000, lambda v: rules.fault(net, v, g.ways(v))):
+            if ring := loops.grow(links, ring, [(5000, 7000)])[0]:
+                if ring := loops.Better(links, 5000, 7000).settle(ring):
                     nodes = _ordered(links.nodes(ring)[:-1])
                     worth[tuple(nodes)] = _score(here, price, nodes)
         best = sorted(worth.values(), reverse=True)
@@ -947,8 +976,14 @@ def test_the_worth_of_a_loop_does_not_depend_on_where_it_begins():
     hooked = [ring for ring in some if ring and 0 < links.bent(ring) < loops.BENT]
     assert len(hooked) > 10
     for ring in hooked:
-        turned = [[*ring[k:-1], *ring[: k + 1]] for k in range(1, len(ring) - 1)] + [ring[::-1]]
-        assert {round(links.worth(one), 9) for one in turned} == {round(links.worth(ring), 9)}
+        turned, worth = (
+            [[*ring[k:-1], *ring[: k + 1]] for k in range(1, len(ring) - 1)] + [ring[::-1]],
+            links.worth(ring),
+        )
+        for one in turned:
+            assert links.worth(one) == pytest.approx(worth, abs=1e-9)
+            links.hooked.clear()  # else it is only remembered
+            assert links.worth(one) == pytest.approx(worth, abs=1e-9)
 
 
 @pytest.mark.parametrize("side, seed", [(5, 3), (5, 5), (5, 8), (6, 5), (6, 9)])
@@ -966,8 +1001,148 @@ def test_the_best_loops_of_small_land(side, seed):
         if (
             len(best) < 3
             and all(metres(mine & v) <= 0.5 * min(metres(mine), metres(v)) for _, v in best)
-            and not routes.Rules().fault(net, nodes, g.ways(nodes))
+            and not routes.Rules().fault(net, nodes)
         ):
             best.append((worth, mine))
-    found, tried = routes.search(here, None, [], None, low / 1000, high / 1000, 0.25, 0, 3, store=False)
+    found, tried = routes.search(here, None, [], low / 1000, high / 1000, 0.25, 0, 3, store=False)
     assert best and [r.score for r in found] == pytest.approx([worth for worth, _ in best], abs=0.005), tried
+
+
+# ------------------------------------------------------------------------------------- a page
+
+
+SPANS = (2.5, 3.5), (3.5, 5)
+
+
+def _together(some, one):
+    """Metres of a loop that run beside each of some others, from the lines alone: within 15 m, at an angle of less than 45 degrees."""
+    at = np.arange(5, one.length, 10.0)
+    here, way = shapely.line_interpolate_point(one, at), coords.along(one, at + 4) - coords.along(one, at - 4)
+    out = []
+    for line in some:
+        near = shapely.line_locate_point(line, here)
+        its = coords.along(line, np.minimum(near + 4, line.length)) - coords.along(line, np.maximum(near - 4, 0))
+        flat = np.abs((way * its).sum(1)) > np.hypot(*way.T) * np.hypot(*its.T) * np.cos(np.pi / 4)
+        out.append(10.0 * (flat & (shapely.distance(line, here) < 15)).sum())
+    return np.array(out)
+
+
+@functools.cache
+def _page(processes=0, pieces=8, stay=(), more=(), refused=()):
+    """The loops of a page on a made-up country, found by so many processes (0: by this one), beside some that are there already."""
+    here = _country(2, 12, gaps=0.05, bad=0.3)
+    alone = SimpleNamespace(map=lambda work, some, chunksize=1: [work(one) for one in some])
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(review.places, "part", lambda *_: coords.Bounds())
+        m.setattr(review, "PIECES", pieces)
+        many = lambda: review._processes(processes)  # noqa: E731
+        m.setattr(review, "_workers", many if processes else lambda: contextlib.nullcontext(alone))
+        land = review.Land(here, "here")
+        land.refused = list(refused)
+        found = review.one_set(land, SPANS, stay=list(stay), more=list(more))
+    here.shared = land.shared
+    return here, found
+
+
+def _ways_of(here, found):
+    return [frozenset(_pieces(here, r.line).tolist()) for r in found]
+
+
+def test_loops_of_a_page_do_not_repeat_each_other():
+    """Of two at most a fifth of the shorter one is on the way of the other, and half of each is on no other at all; by the lines alone."""
+    here, found = _page()
+    most = []
+    for line in (r.line for r in found):
+        others = [r.line for r in found if r.line is not line]
+        share, longer = _together(others, line) / line.length, np.array([v.length >= line.length for v in others])
+        most.append(share[longer].max(initial=0))
+        assert most[-1] < 0.23 and share.sum() < 0.53
+        assert 2500 <= line.length <= 5000 and not routes.meets_itself(line)
+    assert len(found) >= 10 and max(most) > 0.1
+    assert review.Beside(here.shared, found).too_much() == 0, "to the metre, and along either of two"
+
+
+def test_no_loop_of_a_page_has_a_detour():
+    """No other way for a piece of it makes one better by the score, the rules and beside the others, with room to spare: tried one by one,
+    and counted plainly. The page would be nearly as good without the last look, and nobody would know."""
+    here, found = _page()
+    net, use, price = here.network, routes.graph(here, 0, "search", coords.Bounds()).use, _prices(here)
+    tried = 0
+    for k, r in enumerate(found):
+        now, others = _score(here, price, _points(here, r.line)), found[:k] + found[k + 1 :]
+        assert r.score == pytest.approx(now, abs=0.005)
+        fits = routes.Rules(fits=review.Beside(here.shared, others, 0.9))
+        for other in _changes(here, use, price, _points(here, r.line)):
+            metres, tried = net.length[loops.steps(net, other)].sum(), tried + 1
+            if 2500 <= metres <= 5000 and _score(here, price, other) > now + 0.05:
+                assert fits.fault(net, other), (r.name, k)
+    assert tried > 1000
+
+
+def test_the_last_look_minds_the_other_loop_too(monkeypatch):
+    """A loop that stays has a zigzag of 1111 m beside a straight way of 960 m. That is more than a fifth of it, but not of the longer
+    loop over the straight way, which has the sights: the choice refuses that one, and the last look must not lead another one there."""
+    zigzag = [(24 * i, 7 * (-1) ** i + 10) for i in range(41)]
+    there = [*zigzag, (1250, 930), (480, 1650), (-290, 930), zigzag[0]]
+    other = [(0, 0), (960, 0), (1530, -1110), (480, -1870), (-570, -1110), (0, 0)]
+    at = lambda points: [(X + x, Y + y) for x, y in points]  # noqa: E731
+    ways = [(at(pair), {}) for pair in itertools.pairwise(there)] + [(at(other[1:]), {})]
+    ways += [
+        (at(other[:2]), {"way": "earth road", "sights": (1, 2, 3, 4)}),
+        (at([(0, 0), (200, -80), (760, -80), (960, 0)]), {}),
+    ]
+    here = _land([*ways, (at([(-300, 0), (-500, 0)]), {"way": "paved road"})])
+    monkeypatch.setattr(review.places, "part", lambda *_: coords.Bounds())
+    land = review.Land(here, "here")
+    stay, best = (routes.as_route(here, _points(here, LineString(at(some)))) for some in (there, other))
+    assert review.Beside(land.shared, [stay], review.STRICTER)(loops.steps(here.network, best.nodes)), (
+        "by itself it fits"
+    )
+    assert review.Beside(land.shared, [stay, best]).too_much() > 0, "but not by the other one"
+    found = review.one_set(land, ((5, 7),), stay=[stay])
+    assert len(found) == 2 and review.Beside(land.shared, found).too_much() == 0
+
+
+def test_the_same_page_whoever_does_the_work():
+    """In one process or in three, whichever of them is done first: the same loops, in the same order and at the same points."""
+    here, found = _page()
+    for processes in (1, 3):
+        assert [r.nodes for r in _page(processes)[1]] == [r.nodes for r in found]
+    assert set(_ways_of(here, _page(pieces=4)[1])) & set(_ways_of(here, found)), "the land is cut otherwise"
+
+
+def test_a_page_goes_on_from_the_loops_that_there_are():
+    """What the owner likes stays as it is. What they did not refuse is there again as the same loop, by its name, also if it was led the
+    other way round; so it keeps its number and what was said of it. What they refused does not come back."""
+    here, found = _page()
+    named = [routes.replace(r, id=f"x-{k}", nodes=(), line=r.line.reverse()) for k, r in enumerate(found)]
+    stay, more, bad = named[:2], named[2:-1], found[-1]
+    _, again = _page(stay=_Once(stay), more=_Once(more), refused=_Once([bad.line]))
+    assert again[:2] == stay
+    kept = {r.id for r in again if r.id}
+    assert len(kept) >= len(named) - 2 and all(r in named for r in again if r.id)
+    assert len(set(_ways_of(here, again))) == len(again), "none is there twice"
+    assert not any(review._alike(r.line, [bad.line]) for r in again)
+
+
+class _Once(tuple):
+    """Routes for `_page`, which tells two such lists apart by what they are and not by what is in them."""
+
+    __hash__ = object.__hash__
+
+    def __eq__(self, other):
+        return self is other
+
+
+def test_a_page_with_one_loop():
+    """Nothing is beside it, and nothing is on land where no loop fits."""
+    here = _land([(ARC["inner", k], {}) for k in range(12)] + [([_at(0, 3000), _at(0, 3300)], {"way": "paved road"})])
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(review.places, "part", lambda *_: coords.Bounds())
+        land = review.Land(here, "here")
+        (one,) = review.one_set(land, ((5, 7),))
+        assert one.line.length == pytest.approx(_round_the_wheel().length, rel=0.01)
+        assert review.one_set(land, ((9, 12),)) == [] and review.one_set(land, ((9, 12),), more=[one]) == [one]
+        m.setattr(review.places, "part", lambda *_: None)
+        with pytest.raises(routes.NoRoute, match="Name a part of the park"):
+            review.Land(here, "here")

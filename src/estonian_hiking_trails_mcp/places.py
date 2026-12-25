@@ -14,6 +14,7 @@ from . import coords, services
 from .park import Park, Place, units
 from .routes import NoRoute, plain
 
+# Where names are equal, the first kind wins: a route can start at a stop.
 KINDS = (
     "bus stop",
     "car park",
@@ -27,7 +28,7 @@ KINDS = (
     "name",
     "food",
     "lodging",
-)  # where names are equal, the first kind wins: a route can start at a stop
+)
 
 
 def _rank(words: str, p: Place) -> int | None:

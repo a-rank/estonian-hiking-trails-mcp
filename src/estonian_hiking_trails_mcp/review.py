@@ -7,8 +7,10 @@ owner says is kept in `data/review/`.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import datetime as dt
+import gc
 import ipaddress
 import itertools
 import json
@@ -23,19 +25,22 @@ import time
 import urllib.parse
 from collections import defaultdict
 from collections.abc import Callable
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import numpy as np
 import shapely
-from scipy.sparse import csr_matrix
+from scipy.optimize import Bounds, LinearConstraint, milp
+from scipy.sparse import csr_matrix, vstack
 from shapely.geometry import LineString, Point, box
 from shapely.ops import substring
 
 from . import checks, coords, loops, mend, output, places, routes, tracks
 from . import park as parks
-from .park import WAY_NAMES, Park
+from .park import Park
 from .routes import NoRoute, Route
 
 # From km, to km: loops are grown to each of these lengths. Shorter ones are too short for a hike, and longer
@@ -45,11 +50,15 @@ LEAST = 0.3  # the lowest score of a loop that is offered
 # Loops do not repeat each other: of two, at most so much of the shorter one is on the way of the other.
 SHARED = 0.2
 OWN = 0.5  # and at least so much of each is on no other at all, so that none is put together from pieces of its neighbours
-STRICTER = 0.95  # of these limits a loop has to keep while it is mended or polished: two ways to measure it differ by less than that
+STRICTER = (
+    0.95  # so much of these limits a loop keeps while it is mended or polished: then it is measured along itself alone
+)
 LITTLE = 0.1  # by so much of these limits two loops that the owner likes may go over them, if neither can be mended: 22 % for 20 %
 ALIKE = 0.8  # a loop that has so much in common with one that the owner refused is that loop again
 BESIDE = 15.0  # metres: two ways that run nearer than that, in one direction, are the same way
 PREFER = 1.2  # how much more a loop is worth that the owner has spoken of, once it is mended
+PIECES = 32  # of land, in which a search works
+NODES = 5000  # steps of the solver: of 450 loops it finds the best choice in 200 to 2000, of 850 one within 2 % of it, in up to 30 s
 PORT = 8807
 PAGE = Path(__file__).parent / "page"
 FILES = {  # what the page is made of
@@ -71,139 +80,199 @@ LONGEST = 200_000  # bytes that one remark may have
 _now: dict = {}  # what the processes of a search share: they are copies of this one
 
 
+class Land:
+    """A part of the park for a page: its ways as a graph and as links, the small rings that they form, in pieces of land, and which ways
+    run beside which."""
+
+    def __init__(self, park: Park, words: str):
+        if (area := places.part(park, words)) is None:
+            raise NoRoute('Name a part of the park, such as "west of Võsu" or "Harjumaa".')
+        self.park, self.net, self.area, self.refused = park, park.network, area, []
+        self.graph = g = routes.graph(park, 0, "search", area)
+        self.links, self.shared = routes.as_links(park, g.use, g.cost), Shared(self.net, g.use)
+        self.rings = self.pieces(loops.rings(self.links), lambda ring: ring)
+
+    def pieces(self, some: list, ring: Callable[[object], list[int]]) -> list[list]:
+        """Things that each have a ring, in pieces of land with as many in each: always the same pieces, however many processes there are.
+        Each piece is worked on by itself, and those that lie together soon have the same loops."""
+        spots, out = (
+            np.array([self.net.nodes[ring(one)].mean(0) for one in some]).reshape(-1, 2),
+            [np.arange(len(some))],
+        )
+        while len(out) < PIECES:  # each cut in two across its longer side
+            halves = []
+            for part in out:
+                side = np.argmax(np.ptp(spots[part], axis=0)) if len(part) else 0
+                part = part[np.argsort(spots[part, side], kind="stable")]
+                halves += [part[: len(part) // 2], part[len(part) // 2 :]]
+            out = halves
+        return [[some[k] for k in part] for part in out if len(part)]
+
+
 def _through(node: int) -> list[list[int]]:
     """Loops of all lengths through a point."""
-    return routes.through(_now["graph"], _now["links"], node, *_now["limits"], 25)
+    return routes.through(_now["land"].graph, _now["land"].links, node, *_now["limits"], 25)
 
 
-def _grow(job: tuple) -> list[int] | None:
-    """The best loop of some length around a small ring."""
-    ring, low, high = job
-    return loops.grow(_now["links"], ring, low, high, _now["prices"], seen=_now["seen"])
+def _grow(some: list[list[int]]) -> list[list[list[int] | None]]:
+    """For each small ring of a piece of land the best loop of each length around it."""
+    links = _now["land"].links
+    links.forget()
+    return [loops.grow(links, ring, _now["spans"], _now["prices"]) for ring in some]
 
 
-def _settle(job: tuple) -> tuple[tuple, Route] | None:
-    """The same loop by the rules: its ways, by which it is known, and the route. None if it can't keep them, or is no good then."""
-    (ring, low, high), park, g = job, _now["park"], _now["graph"]
-    fault = lambda nodes: _now["rules"].fault(park.network, nodes, g.ways(nodes))  # noqa: E731
-    if not (ring := loops.settle(_now["links"], ring, low, high, fault)):
-        return None
-    route = routes.as_route(park, g, _now["links"].nodes(ring))
-    if route.score < LEAST or _alike(route.line, _now["refused"]):
-        return None
-    return tuple(sorted(g.ways(list(route.nodes)))), route
+def _settle(some: list[tuple[list[int], float, float]]) -> dict[tuple, Route]:
+    """What loops of a piece of land become by the rules, from and to so many metres long: each once, by its ways. Those that can't keep the
+    rules are left out, and those that are no good then."""
+    land, links = _now["land"], _now["land"].links
+    links.forget()
+    rings = [loops.Better(links, low, high).settle(ring) for ring, low, high in some]
+    once = {links.same(ring): ring for ring in rings if ring}
+    # Each also as good as it gets by the score itself, at all lengths of the set: else the choice could not know what may become of it.
+    once |= {links.same(ring): ring for ring in map(routes.last_look(land.park, links, *_now["limits"]), once.values())}
+    found = [routes.as_route(land.park, links.nodes(ring)) for ring in once.values()]
+    return {_ways(land.net, r): r for r in found if r.score >= LEAST and not _alike(r.line, land.refused)}
+
+
+def _ways(net, route: Route) -> tuple[int, ...]:
+    """The ways of a loop, by which it is known whichever way round it is led."""
+    return tuple(sorted(_edges(net, route)))
+
+
+def _edges(net, route: Route) -> list[int]:
+    # One that was read from its file has only its line.
+    pieces = [route.nodes] if route.nodes else mend.trace(net, route.line)
+    return [e for piece in pieces for e in loops.steps(net, piece)]
 
 
 def _alike(line: LineString, others: list[LineString]) -> bool:
     """Whether a loop is nearly the same as one of some others."""
-    near = [other for other in others if other.intersects(line)]
+    near = [other for other in others if shapely.dwithin(other, line, BESIDE)]
     same = [line.intersection(other.buffer(BESIDE)).length / max(line.length, other.length) for other in near]
     return max(same, default=0) >= ALIKE
 
 
-def common(park: Park, lines: list[LineString]) -> np.ndarray:
-    """For each two loops the metres that they have in common: where they run beside each other in one direction. A crossing is
-    none."""
-    net, long = park.network, shapely.length(lines)
-    count = np.ceil(long / 10).astype(int)
-    which = np.repeat(np.arange(len(lines)), count)
-    step = np.arange(len(which)) - np.repeat(np.cumsum(count) - count, count)
-    spots = shapely.line_interpolate_point(np.array(lines)[which], (step + 0.5) / count[which], normalized=True)
-    i, e = net.index.query_nearest(spots, max_distance=2, all_matches=False)
-    on = csr_matrix((np.ones(len(i)), (which[i], e)), shape=(len(lines), len(net.lines)))  # points on each way
-    ways = np.unique(e)
-    # Which ways run beside each other, by points on them, and so which loops run beside each point of a way.
-    line, _, p, other = tracks.alongside(net.lines[ways], net.lines[ways], BESIDE)
-    beside = csr_matrix((np.ones(len(p)), (p, other)), shape=(len(line), len(ways)))
-    followed = (beside @ (on[:, ways].T > 0).astype(np.float32) > 0).astype(np.float32)
-    part = 1 / np.bincount(line, minlength=len(ways))[line]  # of its way, for each point
-    share = csr_matrix((part, (line, np.arange(len(line)))), shape=(len(ways), len(line))) @ followed
-    metres = 10 * (on[:, ways] @ share).toarray()
-    np.fill_diagonal(metres, 0)
-    return np.minimum(metres, metres.T)
+class Shared:
+    """How much loops have in common: where they run beside each other in one direction. A crossing is none. Which ways run beside which is
+    worked out once for the land, and what any loops share follows from that."""
+
+    def __init__(self, net, use: np.ndarray):
+        self.net, ways = net, np.flatnonzero(use)
+        self.number = np.full(len(net.lines), len(ways))  # of each way here; others share a last row with nothing in it
+        self.number[ways], shape = np.arange(len(ways)), len(ways) + 1
+        line, _, point, other = tracks.alongside(net.lines[ways], net.lines[ways], BESIDE)
+        self.beside = csr_matrix((np.ones(len(point), np.float32), (point, other)), shape=(len(line), shape))
+        part = net.length[ways] / np.bincount(line, minlength=len(ways))  # metres that a point of each way stands for
+        self.metres = csr_matrix((part[line], (line, np.arange(len(line)))), shape=(shape, len(line)))
+
+    def followed(self, some: list[Route]) -> np.ndarray:
+        """For each way the metres of it that run beside each of some loops."""
+        edges = [self.number[_edges(self.net, r)] for r in some]
+        loop = np.repeat(np.arange(len(some)), list(map(len, edges)))
+        ways = csr_matrix(
+            (np.ones(len(loop), np.float32), (np.concatenate(edges), loop)), shape=(self.metres.shape[0], len(some))
+        )
+        points = (self.beside @ ways).tocsr()
+        points.data[:] = 1
+        return (self.metres @ points).toarray()
+
+    def common(self, some: list[Route], followed: np.ndarray | None = None) -> np.ndarray:
+        """For each two loops the metres of the first one that run beside the second."""
+        followed = self.followed(some) if followed is None else followed
+        metres = np.stack([followed[self.number[_edges(self.net, r)]].sum(0) for r in some])
+        np.fill_diagonal(metres, 0)
+        return metres
 
 
-def choose(
-    metres: np.ndarray, long: np.ndarray, value: np.ndarray, there: int = 0, begin: list[int] = [], tries: int = 40
-) -> list[int]:
-    """The loops that are worth most together, of which no two repeat each other and each has enough of its own way; the first
-    ones, that are `there` already, in any case. A search for the very best would take for ever: this takes the good ones first,
-    in many slightly different orders, and then puts in others for one where that is better. It is never worse than the choice
-    to `begin` with."""
-    clash, part = metres > SHARED * np.minimum.outer(long, long), metres / long[:, None]
-    many, chance = clash.sum(1) + 1, np.random.default_rng(1)
-    first, best, most = list(range(there)), [], -1.0
-    for k in range(tries):
-        order = np.argsort(-value / many ** chance.uniform(0.3, 1.2) * chance.uniform(0.8, 1.25, len(value)))
-        if k == 0:
-            order = np.concatenate([np.array(begin, int), order])
-        some = _fill(clash, part, first, part[:, first].sum(1), order[~clash[:, first].any(1)[order]])
-        better = True
-        while better:
-            better, against, load = False, clash[:, some].sum(1), part[:, some].sum(1)
-            for k in sorted(some[there:], key=lambda k: value[k]):
-                rest = [v for v in some if v != k]
-                near = (part[:, k] > 0) & (against == clash[:, k])  # what perhaps only this one keeps out
-                new = _fill(clash, part, rest, load - part[:, k], order[near[order]])
-                if value[new[len(rest) :]].sum() > value[k] + 1e-9:
-                    some, better = new, True
-                    break
-        if (worth := float(value[some].sum())) > most:
-            best, most = some, worth
-    return sorted(best)
+def _both(metres: np.ndarray, long: np.ndarray) -> np.ndarray:
+    """What two loops have in common, for both of them the metres along the shorter one."""
+    short = np.where(long[:, None] < long, metres, metres.T)
+    return np.maximum(short, short.T)
 
 
-def _fill(clash: np.ndarray, part: np.ndarray, some: list[int], load: np.ndarray, order: np.ndarray) -> list[int]:
-    """Some loops, and each in this order that fits beside them and those put in before it. The load is how much of each loop is
-    on the ways of these."""
-    out, load, shut = list(some), load.copy(), np.zeros(len(clash), bool)
-    shut[out] = True
-    for k in order:
-        if not shut[k] and load[k] <= 1 - OWN and (part[out, k] <= np.maximum(1 - OWN - load[out], 0)).all():
-            out.append(int(k))
-            shut |= clash[k]
-            shut[k] = True
-            load += part[:, k]
+def _too_much(metres: np.ndarray, long: np.ndarray) -> np.ndarray:
+    """The same against what they may have in common: over 1 they repeat each other."""
+    return _both(metres, long) / (SHARED * np.minimum.outer(long, long))
+
+
+def choose(metres: np.ndarray, long: np.ndarray, value: np.ndarray, there: int = 0) -> list[int]:
+    """The loops that are worth most together, of which no two repeat each other and each has enough of its own way, see `Shared.common`;
+    the first ones, that are `there` already, in any case, also if they share too much. No choice is better, or hardly, see `NODES`."""
+    # Always in a new process. The solver starts threads, and a copy of a process that has had them hangs as soon as it solves something;
+    # and it writes notes of its own to the standard output.
+    with _processes(1, lambda: os.dup2(os.open(os.devnull, os.O_WRONLY), 1)) as one:
+        return one.submit(_solved, metres, long, value, there).result()
+
+
+def _solved(metres: np.ndarray, long: np.ndarray, value: np.ndarray, there: int) -> list[int]:
+    n, stay = len(long), np.arange(len(long)) < there
+    clash, part = _too_much(metres, long) > 1, metres / long[:, None]
+    left = (1 - OWN) * long - metres[:, stay].sum(1)  # metres that each may still share
+    may = ~_beaten(clash, metres, part, value, stay)
+    i, j = np.nonzero(np.triu(clash & may & may[:, None], 1))
+    i, j = i[~stay[j]], j[~stay[j]]
+    pairs = csr_matrix((np.ones(2 * len(i)), (np.tile(np.arange(len(i)), 2), np.r_[i, j])), shape=(len(i), n))
+    # What a loop shares with all others together, against what it still may. That counts only if it is taken itself.
+    more, most = np.where(clash | stay | ~may, 0, part), np.maximum(left, 0) / long
+    spare = np.maximum(more.sum(1) - most, 0)
+    found = milp(
+        -value,
+        integrality=np.ones(n),
+        bounds=Bounds(stay, stay | may & (left >= -0.001)),
+        constraints=LinearConstraint(
+            vstack([pairs, csr_matrix(more + np.diag(spare))]),
+            ub=np.r_[np.ones(len(i)), most + spare],
+        ),
+        options={"node_limit": NODES, "mip_rel_gap": 0},
+    )
+    return np.flatnonzero(stay if found.x is None else found.x > 0.5).tolist()
+
+
+def _beaten(clash: np.ndarray, metres: np.ndarray, part: np.ndarray, value: np.ndarray, stay: np.ndarray) -> np.ndarray:
+    """The loops that another one always beats: it is worth as much, repeats none that could be chosen beside the first one, and shares no
+    more with any of these. Without them the solver needs half of the time, and the best choice is the same."""
+    out = np.zeros(len(value), bool)
+    for k in np.argsort(value, kind="stable"):
+        beside = ~out & ~clash[k]
+        beside[k] = False
+        for other in np.flatnonzero(~out & clash[k] & (value >= value[k]) & ~stay):
+            less = (metres[beside, other] <= metres[beside, k]).all() and (part[other, beside] <= part[k, beside]).all()
+            if other != k and not stay[k] and less and not clash[other][beside].any():
+                out[k] = True
+                break
     return out
 
 
-def _best(park: Park, there: list[Route], pool: list[Route], begin: list[Route] = [], tries: int = 40) -> list[Route]:
-    """The best choice of a pool beside the loops that there are already, and no worse than the one to begin with. A loop is
-    worth something for each km, the more the better it is, and something for being one more."""
+def _best(shared: Shared, there: list[Route], pool: list[Route], begin: list[Route] = []) -> list[Route]:
+    """The best choice of a pool beside the loops that there are already, or the one to `begin` with, if none is better. A loop is worth
+    something for each km, the more the better it is, and something for being one more."""
     if not pool:
         return []
-    lines, n, last = [r.line for r in there + pool], len(there), {id(r) for r in begin}
-    long, score = shapely.length(lines), np.array([r.score for r in there + pool])
-    value = (2 + long / 1000) * np.maximum(score, 0.2) * np.where([bool(r.was) for r in there + pool], PREFER, 1)
-    first = [n + k for k, r in enumerate(pool) if id(r) in last]
-    return [pool[k - n] for k in choose(common(park, lines), long, value, n, first, tries)[n:]]
+    some, n = there + pool, len(there)
+    long, score = np.array([r.line.length for r in some]), np.array([r.score for r in some])
+    value = (2 + long / 1000) * np.maximum(score, 0.2) * np.where([bool(r.was) for r in some], PREFER, 1)
+    chosen, last = choose(shared.common(some), long, value, n), {id(r) for r in begin}
+    before = [k for k, r in enumerate(some) if k < n or id(r) in last]
+    return [some[k] for k in (before if value[before].sum() > value[chosen].sum() - 1e-6 else chosen)[n:]]
 
 
 class Beside:
     """Whether a loop, given by its edges, fits beside some others: whether it repeats none of them, and leaves each enough way of its
     own, and has enough itself. `taken` are the ways of these others."""
 
-    def __init__(self, park: Park, some: list[Route], tight: float = 1.0):
-        self.net, net, self.tight = park.network, park.network, tight
-        lines = np.array([r.line for r in some], dtype=object)
-        near = np.unique(net.index.query(lines, predicate="dwithin", distance=BESIDE)[1])
-        which, _, i, j = tracks.alongside(net.lines[near], lines, BESIDE)
-        i, j = np.unique(np.stack([i, j]), axis=1)  # a point may be near several pieces of one loop
-        part = net.length[near] / np.bincount(which, minlength=len(near))  # metres that each point stands for
-        shape = (len(net.lines), len(lines))
-        self.on = csr_matrix((part[which[i]], (near[which[i]], j)), shape=shape)  # metres of each way beside each loop
-        self.long, self.common = shapely.length(lines), common(park, list(lines))
+    def __init__(self, shared: Shared, some: list[Route], tight: float = 1.0):
+        self.shared, self.net, self.tight, self.on = shared, shared.net, tight, shared.followed(some)
+        self.long, self.common = np.array([r.line.length for r in some]), shared.common(some, self.on)
         self._limits()
 
     def _limits(self) -> None:
         left = (1 - OWN) * self.long - self.common.sum(1)  # metres that each may still share
         self.most = self.tight * np.minimum(SHARED * self.long, np.maximum(left, 0))
-        self.taken = self.on.max(1).toarray().ravel() >= 0.5 * self.net.length
+        self.taken = self.on.max(1, initial=0)[self.shared.number] >= 0.5 * self.net.length
 
     def over(self) -> tuple[np.ndarray, np.ndarray]:
         """How much these loops have in common with each other: more than 1 is too much for two of them, and for one with all others."""
-        both = self.common / (SHARED * np.minimum.outer(self.long, self.long))
-        return both, self.common.sum(1) / ((1 - OWN) * self.long)
+        return _too_much(self.common, self.long), self.common.sum(1) / ((1 - OWN) * self.long)
 
     def too_much(self) -> float:
         return float(sum(np.maximum(v - 1, 0).sum() for v in self.over()))
@@ -216,82 +285,85 @@ class Beside:
         return other
 
     def __call__(self, edges: list[int]) -> bool:
-        metres, mine = np.asarray(self.on[edges].sum(0)).ravel(), self.net.length[edges].sum()
+        metres, mine = self.on[self.shared.number[edges]].sum(0), self.net.length[edges].sum()
         few = metres <= np.minimum(self.most, self.tight * SHARED * mine)
         return bool(few.all() and metres.sum() <= self.tight * (1 - OWN) * mine)
 
 
-def one_set(
-    park: Park,
-    words: str,
-    spans,
-    say=lambda text: None,
-    stay: list[Route] = [],
-    more: list[Route] = [],
-    refused: list[LineString] = [],
-) -> list[Route]:
+def one_set(land: Land, spans, say=lambda text: None, stay: list[Route] = [], more: list[Route] = []) -> list[Route]:
     """Loops in a part of the park that do not repeat each other, by the rules of a plain search. Those that `stay` are among them in
     any case, and `more` may be. For each length, loops are grown around every small ring of ways there, and the best ones taken that lead
     through points all over the land; either kind finds some that the other does not. Each is made as good as it gets, and the
-    best ones are chosen, but none that is nearly the same as one that was `refused`. Then it goes on beside these and chooses anew, until
+    best ones are chosen, but none that is nearly the same as one that was refused. Then it goes on beside these and chooses anew, until
     nothing gets better."""
-    area, net = places.part(park, words), park.network
-    if area is None:
-        raise NoRoute('Name a part of the park, such as "west of Võsu" or "Harjumaa".')
-    g = routes.graph(park, 0, "search", area)
-    links = routes.as_links(park, g.use, g.cost)
-    spans = [(1000 * low, 1000 * high) for low, high in spans]
+    net, links, spans = land.net, land.links, [(1000 * low, 1000 * high) for low, high in spans]
     limits = min(low for low, _ in spans), max(high for _, high in spans)
-    _now.update(park=park, graph=g, links=links, limits=limits, refused=refused)
-    jobs = [(ring, low, high) for low, high in spans for ring in loops.rings(links)]
-    if not (rings := g.rings(limits[0])):  # the land there is too small for such a loop
-        return stay + _best(park, stay, list(more))
+    if not (rings := land.graph.rings(limits[0])):  # the land there is too small for such a loop
+        return stay + _best(land.shared, stay, list(more))
     points = routes.everywhere(net, rings, 250, 250)
+    _now.update(land=land, spans=spans, limits=limits)
     with _workers() as workers:
-        there = workers.map(_through, points, chunksize=2)
+        there = list(workers.map(_through, points, chunksize=2))
     those = loops.Some(links, [ring for rings in there for ring in rings])
     of = np.repeat(np.arange(len(points)), [len(rings) for rings in there])
-    some, pool = list(stay), {("mended", k): r for k, r in enumerate(more)}
+    some, pool = list(stay), {_ways(net, r): r for r in more}
     for number in itertools.count(1):
-        fits, prices = Beside(park, some) if some else None, {}
+        fits, prices = Beside(land.shared, some) if some else None, {}
         if fits:
             links.blame(routes.TOO_MUCH["fits"], fits.taken)
             prices = {routes.TOO_MUCH["fits"]: loops.DEARER}
-        _now.update(prices=prices, rules=routes.Rules(fits=fits), seen={})
-        begun = {}  # each loop once: most rings of a place grow into the same few
+        routes.Rules(fits=fits).judge(links)
+        _now.update(prices=prices)
+        begun, found = {}, {}  # each loop once: most rings of a place grow into the same few
         with _workers() as workers:
-            for (_, low, high), ring in zip(jobs, workers.map(_grow, jobs, chunksize=8)):
-                if ring:
-                    begun.setdefault((loops.same(ring), low), (ring, low, high))
+            for grown in itertools.chain.from_iterable(workers.map(_grow, land.rings, chunksize=1)):
+                for (low, high), ring in zip(spans, grown):
+                    if ring:
+                        begun.setdefault((links.same(ring), low), (ring, low, high))
             worth = those.worth(prices)
             for low, high in spans:
                 long = (those.length >= low) & (those.length <= high)
                 for k in range(len(points)):
                     for best in those.best(np.where(long & (of == k), worth, -np.inf), 2):
-                        begun.setdefault((loops.same(those.rings[best]), low), (those.rings[best], low, high))
-            found = dict(filter(None, workers.map(_settle, begun.values(), chunksize=2)))
+                        begun.setdefault((links.same(those.rings[best]), low), (those.rings[best], low, high))
+            for fine in workers.map(_settle, land.pieces(list(begun.values()), lambda job: job[0]), chunksize=1):
+                found = fine | found
         new = {ways: route for ways, route in found.items() if ways not in pool}
         pool |= dict(sorted(new.items(), key=lambda v: (-v[1].score, v[0])))
-        # Twice from all that there is; then the last choice only gets better here and there.
-        last, some = some, stay + _best(park, stay, list(pool.values()), some, 40 if number <= 2 else 4)
+        last, some = some, stay + _best(land.shared, stay, list(pool.values()), some)
         km = sum(r.line.length for r in some) / 1000
         say(f"Search {number}: {len(begun)} loops, {len(new)} new ones fit; the best choice: {len(some)}, {km:.0f} km")
         if {id(r) for r in some} == {id(r) for r in last}:
             break
-    beside = Beside(park, some, STRICTER) if some else None
-    for k, route in enumerate(some):  # a last look for better ways, by the score itself, for each beside all others
-        if k >= len(stay) and not route.was:
-            rules = routes.Rules(fits=beside.without(k))
-            better = routes.as_route(park, g, routes.last_look(park, g, links, list(route.nodes), rules, *limits))
-            if better.score > route.score + 0.01 and not _alike(better.line, refused):
-                some[k] = better
-                beside = Beside(park, some, STRICTER)
+    beside, look = Beside(land.shared, some, STRICTER) if some else None, routes.last_look(land.park, links, *limits)
+    for k, route in enumerate(some):  # a last look for better ways, by the score itself, beside all others
+        if k >= len(stay) and not (route.id or route.was):  # only for new ones
+            routes.Rules(fits=beside.without(k)).judge(links)
+            better = routes.as_route(land.park, links.nodes(look(links.ring(list(route.nodes)))))
+            if better.score > route.score + 0.01 and not _alike(better.line, land.refused):
+                now = Beside(land.shared, [*some[:k], better, *some[k + 1 :]], STRICTER)
+                # The rule measured along this one alone, and a shorter one beside it may share more.
+                if now.too_much() <= beside.too_much():
+                    some[k], beside = better, now
     return some
 
 
+@contextlib.contextmanager
 def _workers():
-    """Several processes, but a quarter of the computer at most: with half of it the fans of a laptop get loud."""
-    return multiprocessing.get_context("fork").Pool(max(1, min(6, (os.cpu_count() or 4) // 4)))
+    """Several processes, but a quarter of the computer at most: with half of it the fans of a laptop get loud. What is there by now is
+    nothing to be cleared away: if Python went on looking through it, each process would soon have a copy of its own."""
+    gc.freeze()
+    try:
+        with _processes(max(1, min(6, (os.cpu_count() or 4) // 4))) as workers:
+            yield workers
+    finally:
+        gc.unfreeze()
+
+
+def _processes(many: int, begin: Callable | None = None) -> ProcessPoolExecutor:
+    """Copies of this process, with all that is in its memory. If one of them dies, because the computer has no memory left, there is an
+    error; a `multiprocessing.Pool` would wait for its answer for ever."""
+    return ProcessPoolExecutor(many, multiprocessing.get_context("fork"), begin)
 
 
 # ------------------------------------------------------------------------------------------------ what the page shows
@@ -303,15 +375,12 @@ def _points(line) -> list[list[float]]:
 
 def _parts(park: Park, line: LineString) -> list[list]:
     """The line in pieces, each with the ground that it runs on: "hard" for asphalt and gravel, "" where no way is mapped."""
-    net = park.network
-    _, edges = checks.ground(park, line)
-    ways = ["" if e < 0 else "hard" if net.surfaced[e] else WAY_NAMES[net.way[e]] for e in edges]
-    out, begin = [], 0
-    for i in range(1, len(ways) + 1):
-        if i == len(ways) or ways[i] != ways[begin]:
-            end = line.length if i == len(ways) else i * checks.STEP
-            out.append([ways[begin], _points(substring(line, begin * checks.STEP, end).simplify(0.8))])
-            begin = i
+    ways, at = checks.drawn(park, line), 0
+    out = []
+    for kind, some in itertools.groupby(ways):
+        begin, at = at, at + len(list(some))
+        end = line.length if at == len(ways) else at * checks.STEP
+        out.append([kind, _points(substring(line, begin * checks.STEP, end).simplify(0.8))])
     return out
 
 
@@ -390,14 +459,38 @@ def build(words: str, sets=SETS, say=lambda text: None) -> Path:
     """Search the loops of a part of the park and write them down for the page. Those that the owner called good stay on it, and of the
     others that they said something about, other than no, the ones that fit best; all of them as the rules want them now, and as
     `wishes.json` says that they want them. Returns the folder."""
-    park, folder = parks.load(), _folder(words)
-    kept, refused = _kept(park, folder, words, sets, say), _refused(folder)
-    found = [one_set(park, words, spans, say, *kept[k], refused) for k, spans in enumerate(sets)]
-    if not any(found):
-        raise NoRoute(f"There is no loop of {sets[0][0][0]} km or more {words}.")
-    found = [[r if r.id else replace(routes.save(r), was=r.was) for r in some] for some in found]
-    _keep_links(park, folder, [r.line for some in found for r in some])
-    return describe(words, found, sets, say)
+    with parks.in_use():
+        park, folder = parks.load(), _folder(words)
+        if thread := parks.renewal():  # it would change the map meanwhile, and hold locks that the processes here copy
+            say("First the map is renewed. That takes some minutes.")
+            thread.join()
+            park = parks.load()
+        land = Land(park, words)
+        land.refused, kept = _refused(folder), _kept(land, folder, sets, say)
+        found = [one_set(land, spans, say, *kept[k]) for k, spans in enumerate(sets)]
+        if not any(found):
+            raise NoRoute(f"There is no loop of {sets[0][0][0]} km or more {words}.")
+        there = _earlier(land.net, folder)
+        for some in found:
+            for k, r in enumerate(some):
+                if not r.id:
+                    old = None if r.was else there.get(_ways(land.net, r))
+                    some[k] = replace(old, score=r.score, nodes=r.nodes) if old else routes.save(r)
+        describe(words, found, sets, say, park)
+        _keep_links(park, folder, [r.line for some in found for r in some])
+        _now.clear()
+    return folder
+
+
+def _earlier(net, folder: Path) -> dict[tuple, Route]:
+    """All loops that were ever on a page, by their ways: one that is found again is the same loop, with its number and the words on it,
+    also if it is led the other way round now. Of several with the same ways the one that the owner has spoken of counts."""
+    data, said = _read(folder / "loops.json", {"loops": []}), _read(folder / "remarks.json", [])
+    rows, spoken = [*data.get("before", []), *data["loops"]], {one["route"] for one in said}
+    known = sorted(
+        (v["id"] for v in rows if (routes.DATA / "routes" / f"{v['id']}.json").exists()), key=spoken.__contains__
+    )
+    return {ways: old for old in map(routes.read, known) if (ways := _ways(net, old))}
 
 
 def _refused(folder: Path) -> list[LineString]:
@@ -409,13 +502,13 @@ def _refused(folder: Path) -> list[LineString]:
     return [routes.read(route).line for route in no if (routes.DATA / "routes" / f"{route}.json").exists()]
 
 
-def _kept(park: Park, folder: Path, words: str, sets, say) -> list[tuple[list[Route], list[Route]]]:
+def _kept(land: Land, folder: Path, sets, say) -> list[tuple[list[Route], list[Route]]]:
     """For each set the loops that stay, because the owner likes them, and those that may be chosen again, as they should be now."""
     out: list[tuple[list[Route], list[Route]]] = [([], []) for _ in sets]
     if not (folder / "loops.json").exists():
         return out
     remarks, wanted = Remarks(folder), _read(folder / "wishes.json", {})
-    area, longest = places.part(park, words), 1000 * max(b for spans in sets for _, b in spans)
+    longest = 1000 * max(b for spans in sets for _, b in spans)
     jobs, number = [], {}
     for route, one in remarks.loops.items():
         spoken = remarks.last(route)  # of itself, or of what it was before it was mended: then that is worked in by now
@@ -426,15 +519,15 @@ def _kept(park: Park, folder: Path, words: str, sets, say) -> list[tuple[list[Ro
         liked, number[route] = spoken["verdict"] == "good", one["n"]
         hard = sum(LineString(points).length for kind, points in one["parts"] if kind == "hard" and len(points) > 1)
         jobs.append((route, wanted.get(route, {}), low, longest if liked else high, liked, k, hard))
-    _now.update(park=park, graph=routes.graph(park, 0, "search", area), area=area)
+    _now.update(land=land)
     with _workers() as workers:
-        mended = workers.map(_mend, jobs, chunksize=2)
+        mended = list(workers.map(_mend, jobs, chunksize=2))
     for (*_, low, high, liked, k, _), new in zip(jobs, mended):
-        if new and (liked or low <= new.line.length <= high):
+        if new and (liked or low <= new.line.length <= high and not _alike(new.line, land.refused)):
             out[k][0 if liked else 1].append(new)
     known = {job[0]: job for job in jobs}
     for stay, _ in out:
-        _part(park, stay, lambda r, fits: _mend(known[r.was or r.id], fits))
+        _part(land.shared, stay, lambda r, fits: _mend(known[r.was or r.id], fits))
     here = [r for stay, _ in out for r in stay]
     stay = {r.was or r.id for r in here}
     good = [job[0] for job in jobs if job[4]]
@@ -451,32 +544,33 @@ def _kept(park: Park, folder: Path, words: str, sets, say) -> list[tuple[list[Ro
 
 def _mend(job: tuple, fits=None) -> Route | None:
     """A loop that the owner has spoken of, as they want it: the same route if nothing has to change."""
-    (route, wanted, low, high, liked, _, hard), park, g = job, _now["park"], _now["graph"]
+    (route, wanted, low, high, liked, _, hard), land = job, _now["land"]
     old, wishes = routes.read(route), _wishes(wanted)
-    if not (nodes := mend.mend(park, old.line, wishes, low, high, liked, fits, _now["area"], hard)):
+    if not (nodes := mend.mend(land.park, old.line, wishes, low, high, liked, fits, land.area, hard)):
         return None
-    new = routes.as_route(park, g, nodes, wishes.begin)
+    new = routes.as_route(land.park, nodes, wishes.begin)
     begun = not wishes.begin or np.hypot(*np.subtract(new.line.coords[0], old.line.coords[0])) < 30
     if new.line.hausdorff_distance(old.line) < 2 and begun:
         return replace(old, score=new.score, nodes=new.nodes)
     return replace(new, was=route)
 
 
-def _part(park: Park, some: list[Route], again: Callable[[Route, Callable], Route | None]) -> None:
+def _part(shared: Shared, some: list[Route], again: Callable[[Route, Callable], Route | None]) -> None:
     """Once they are mended, loops that the owner likes may repeat each other. Then one of the two is mended `again` with regard to the
     others: the one that has changed more, or else the other one. If that does not help, the better one stays; but none goes for a percent
     or two too much, the page tells what they share."""
-    there, most = Beside(park, some, STRICTER) if some else None, 1.0
+    there, most = Beside(shared, some, STRICTER) if some else None, 1.0
     while len(some) > 1:
         over, load = there.over()
         if max(over.max(), load.max()) <= most:
             return
         i = int(np.argmax(over.max(1) if over.max() > most else load))
-        pair, worst = [i, int(np.argmax(there.common[i]))], max(over[i].max(), load[i]) - 1
+        other = np.argmax(over[i] if over.max() > most else there.common[i])
+        pair, worst = [i, int(other)], max(over[i].max(), load[i]) - 1
         left = {k: mend.left(routes.read(some[k].was).line, some[k].line) if some[k].was else 1.0 for k in pair}
         for k in sorted(pair, key=lambda k: (left[k], some[k].score)):
             if new := again(some[k], there.without(k)):
-                now = Beside(park, [*some[:k], new, *some[k + 1 :]], STRICTER)
+                now = Beside(shared, [*some[:k], new, *some[k + 1 :]], STRICTER)
                 if now.too_much() < there.too_much() - 0.5 * worst:  # there may be others beside these two
                     some[k], there = new, now
                     break
@@ -494,31 +588,36 @@ def _keep_links(park: Park, folder: Path, lines: list[LineString]) -> None:
     net, out = park.network, {}
     for line in lines:
         for piece in mend.trace(net, line):
-            edges = [net.between[pair] for pair in zip(piece, piece[1:])]
-            for free, some in itertools.groupby(zip(edges, piece, piece[1:]), lambda v: net.way[v[0]] == routes.FREE):
+            for free, some in itertools.groupby(
+                zip(loops.steps(net, piece), piece, piece[1:]), lambda v: net.way[v[0]] == routes.FREE
+            ):
                 if free:
                     run = list(some)
-                    drawn = routes.line_of(net, [e for e, *_ in run], run[0][1])
+                    drawn = routes.line_of(net, [run[0][1], *(b for *_, b in run)])
                     out.setdefault(frozenset((run[0][1], run[-1][2])), np.round(drawn.coords, 2).tolist())
     shapes = [{"type": "LineString", "coordinates": points} for points in out.values()]
     features = [{"type": "Feature", "properties": {}, "geometry": shape} for shape in shapes]
     parks._write(folder / "links.geojson", json.dumps({"type": "FeatureCollection", "features": features}).encode())
 
 
-def describe(words: str, sets_found: list[list[Route]], sets=SETS, say=lambda text: None) -> Path:
+def describe(
+    words: str, sets_found: list[list[Route]], sets=SETS, say=lambda text: None, park: Park | None = None
+) -> Path:
     """Write down what the page shows of the loops of each set. A loop that was there before keeps its number, and no other ever
     gets it, so that remarks such as "better than 12" stay true."""
-    park, folder = parks.load(), _folder(words)
+    park, folder = park or parks.load(), _folder(words)
     old, keys = _read(folder / "loops.json", {"loops": []}), ("id", "n", "name", "km", "set")
     wanted, spoken = _read(folder / "wishes.json", {}), Remarks(folder) if old["loops"] else None
-    was = {v["id"]: v["was"] for v in old["loops"] if "was" in v}  # of loops that were mended before
-    known = {v["id"]: {k: v[k] for k in keys if k in v} for v in (*old["loops"], *old.get("before", []))}
-    for v in (
-        *old["loops"],
-        *old.get("before", []),
-    ):  # what it was before: the verdict on that still counts, see Remarks.last
+    known, parent = (
+        {},
+        {},
+    )  # each loop that was ever here, and what one that was mended had been: the verdict on that still counts
+    for v in (*old["loops"], *old.get("before", [])):
+        known[v["id"]] = {k: v[k] for k in keys if k in v}
         if "was" in v:
+            parent[v["id"]] = v["was"]["id"]
             known[v["id"]]["was"] = {"id": v["was"]["id"]}
+    was = {v["id"]: v["was"] for v in old["loops"] if "was" in v}
     number, found = {k: v["n"] for k, v in known.items()}, [r for some in sets_found for r in some]
     _now.update(park=park)
     with _workers() as workers:
@@ -537,14 +636,21 @@ def describe(words: str, sets_found: list[list[Route]], sets=SETS, say=lambda te
                     last += 1
                     number[route.id] = last
                 one = {"n": number[route.id], "set": k, "place": place, **facts[route.id]}
-                if route.was:  # what the owner has seen and spoken of last: the loop before, or the one before that
-                    first = route.was if route.was not in was or spoken.said.get(route.was) else was[route.was]["id"]
-                    one["was"] = _was(route, first, known[first], wanted.get(first, {}))
-                    one["was"]["verdict"] = (spoken.last(first) or NOTHING)["verdict"]
-                elif route.id in was:
+                if route.id in was and not route.was:
                     one["was"] = was[route.id]
+                elif first := route.was or parent.get(route.id):
+                    if first in parent and not spoken.said.get(first):
+                        first = parent[first]  # what the owner has seen and spoken of last
+                    line = [first]
+                    while line[-1] in parent and parent[line[-1]] not in line:
+                        line.append(parent[line[-1]])
+                    if route.id not in line:  # else it has become again what it once was
+                        one["was"] = _was(route, first, known[first], wanted.get(first, {}))
+                        one["was"]["verdict"] = (spoken.last(first) or NOTHING)["verdict"]
                 out.append(one)
-    metres = common(park, [r.line for r in found])
+    use = np.zeros(len(park.network.lines), bool)
+    use[[e for r in found for e in _edges(park.network, r)]] = True
+    metres = _both(Shared(park.network, use).common(found), np.array([r.line.length for r in found]))
     row, which = (
         {r.id: k for k, r in enumerate(found)},
         np.repeat(np.arange(len(sets_found)), list(map(len, sets_found))),
@@ -603,14 +709,8 @@ def _rings(shape) -> list[LineString]:
 
 def _trails(park: Park, area) -> np.ndarray:
     """The marked trails, as the maps of the server draw them."""
-    net = park.network
-    on = (
-        (net.marked > 0.5)
-        & ~net.own
-        & (net.way != WAY_NAMES.index("forest ride"))
-        & shapely.intersects(net.lines, area)
-    )
-    return shapely.simplify(shapely.get_parts(shapely.line_merge(shapely.multilinestrings(net.lines[on]))), 1.5)
+    some = shapely.multilinestrings(output.marked(park, area))
+    return shapely.simplify(shapely.get_parts(shapely.line_merge(some)), 1.5)
 
 
 def _folder(words: str) -> Path:
@@ -642,9 +742,8 @@ class Remarks:
     def __init__(self, folder: Path):
         self.folder, self.lock, self.stamp = folder, threading.Lock(), None
         self.said: dict[str, dict] = {}
-        self.times: dict[
-            str, dict[str, dt.datetime]
-        ] = {}  # when the verdict, the comment and the spots of each loop were said
+        # When the verdict, the comment and the spots of each loop were said.
+        self.times: dict[str, dict[str, dt.datetime]] = {}
         self.begun, self.number = time.time_ns(), 0
         for row in self._log().read_bytes().splitlines():
             try:
@@ -689,12 +788,16 @@ class Remarks:
         """What there is to know of a loop, also of one that is no longer on the page: it may still be open in a browser."""
         return self.loops.get(route) or self._before.get(route)
 
-    def last(self, route: str) -> dict | None:
-        """What was said last of a loop: of itself, and as long as that has no verdict, of what it was before it was mended."""
+    def last(self, route: str, after: tuple[str, ...] = ()) -> dict | None:
+        """What was said last of a loop: of itself, and as long as that has no verdict, of what it was before it was mended. `after` are
+        those that led here."""
         own, was = self.said.get(route), (self.known(route) or {}).get("was")
         if own and not (own["verdict"] or own["comment"].strip() or own["spots"]):
             own = None
-        before = self.last(was["id"]) if was and not (own and own["verdict"]) else None
+        after = *after, route
+        before = (
+            self.last(was["id"], after) if was and was["id"] not in after and not (own and own["verdict"]) else None
+        )
         return {**own, "verdict": before["verdict"]} if own and before else own or before
 
     def _log(self) -> Path:
@@ -857,9 +960,8 @@ class _Page(BaseHTTPRequestHandler):
         if what in FILES:
             return self._send(200, (PAGE / what).read_bytes(), FILES[what])
         if what == "loops.json":
-            version = (
-                self.server.remarks.version()
-            )  # asked first: if there are new loops by the time that they are read, the page tells
+            # Asked first: if there are new loops by the time that they are read, the page tells.
+            version = self.server.remarks.version()
             return self._send(200, (self.server.folder / what).read_bytes(), X_Loops=version)
         if what == "remarks.json":
             mark, said = self.server.remarks.news(self.headers.get("If-None-Match"))
@@ -868,7 +970,8 @@ class _Page(BaseHTTPRequestHandler):
         if what.startswith("gpx/") and route in self.server.remarks.loops:
             try:
                 r = routes.read(route)
-                body = output.gpx(r, checks.check(parks.load(), r, None)).encode()
+                with parks.in_use():
+                    body = output.gpx(r, checks.check(parks.load(), r, None)).encode()
             except (NoRoute, parks.NotReady) as e:
                 return self._fail(503, str(e))
             return self._send(
@@ -911,7 +1014,10 @@ def main(args: list[str]) -> None:
     folder, say = _folder(words), lambda text: print(text, flush=True)
     if again or not (folder / "loops.json").exists():
         say(f"Searching all loops {words}. For a large part of the park this takes some minutes.")
-        build(words, say=say)
+        try:
+            build(words, say=say)
+        except BrokenProcessPool:
+            sys.exit("One of the processes was stopped, probably because the memory is full. The page stays as it was.")
     try:
         server = _Server(folder, port)
     except OSError:

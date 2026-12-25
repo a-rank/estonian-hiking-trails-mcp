@@ -6,7 +6,9 @@ import contextlib
 import datetime as dt
 import http.client
 import inspect
+import itertools
 import json
+import multiprocessing
 import os
 import re
 import resource
@@ -17,6 +19,7 @@ import subprocess
 import threading
 import time
 import xml.etree.ElementTree as ET
+from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -277,30 +280,30 @@ def test_a_gpx_file_has_all_that_the_check_found(walk):
     )
 
 
-def test_the_way_from_the_end_is_looked_at_too(walk):
-    """Of a route to another stop: a zone that is closed all year on the last 400 m is told in the check, in the short answer and on the
-    phone; and each place where the route enters one zone gets a point there, with what is so on that day."""
+def test_the_way_to_the_start_is_looked_at_too(walk):
+    """A zone that is closed all year on the last 400 m to it is told in the check, in the short answer and on the phone; and each place
+    where one enters a zone gets a point there, with what is so on that day."""
     park, route = walk
     zones = [
-        parks.Zone("Eraldi", parks.ALL_YEAR, "", area(2200, -100, 2300, 100)),
+        parks.Zone("Eraldi", parks.ALL_YEAR, "", area(-300, -100, -200, 100)),
         parks.Zone("Kaks korda", [(201, 630)], "", shapely.union_all([area(100, -9, 200, 9), area(300, -9, 400, 9)])),
     ]
     park = routes.replace(park, zones=zones)
-    leave = {"place": "bus stop Mujal", "metres": 400, "points": here((2000, 0), (2400, 0))}
-    full = checks.check(park, routes.replace(route, leave=leave), OCTOBER)
-    (closed,) = full["the_way_from_the_end"]["closed_zones_on_the_route"]
+    way = {"place": "bus stop Mujal", "metres": 400, "off_forest_ways": 0, "points": here((-400, 0), (0, 0))}
+    full = checks.check(park, routes.replace(route, access=way), OCTOBER)
+    (closed,) = full["the_way_to_the_start"]["closed_zones_on_the_route"]
     assert (closed["zone"], closed["metres_inside"], closed["closed_that_day"]) == ("Eraldi", 100, True)
     assert any(words.startswith("Eraldi: closed all year") for words in checks.summary(full)["closed_zones"])
-    root = ET.fromstring(output.gpx(routes.replace(route, leave=leave), full).encode())
+    root = ET.fromstring(output.gpx(routes.replace(route, access=way), full).encode())
     points = []
     for p in root.findall("{*}wpt"):
         x, y = coords.x_y(float(p.get("lat")), float(p.get("lon")))
         if p.find("{*}name").text.startswith("Closed zone"):
             points.append((round(x - EAST), p.find("{*}desc").text))
-    assert points == [
+    assert sorted(points) == [
+        (-300, "Eraldi: closed all year, also on 2027-10-01"),
         (100, "Kaks korda: closed 1 Feb to 30 Jun, but not on 2027-10-01"),
         (300, "Kaks korda: closed 1 Feb to 30 Jun, but not on 2027-10-01"),
-        (2200, "Eraldi: closed all year, also on 2027-10-01"),
     ]
 
 
@@ -348,18 +351,50 @@ def test_a_map_of_a_route_shows_what_it_says(walk, white):
     assert any("Maa- ja Ruumiamet" in w and "not tried out" in w for _, w in white)
 
 
-def test_a_map_shows_the_ways_to_the_start_and_from_the_end(walk, white, monkeypatch):
+def test_a_saved_walk_to_another_stop(walk, monkeypatch, tmp_path):
+    """Until 2026-12-25 a route could end elsewhere, with a way on to a stop. What lies on that is still told."""
     park, route = walk
-    ways = [
-        {"place": "x", "metres": 100, "points": here(*points)}
-        for points in (((0, -200), (0, 0)), ((2000, 0), (2000, 200)))
-    ]
-    drawn, line = [], output._Sheet.line
+    monkeypatch.setattr(routes, "DATA", tmp_path)
+    park = routes.replace(park, zones=[parks.Zone("Eraldi", parks.ALL_YEAR, "", area(2200, -100, 2300, 100))])
+    saved = routes.save(route)
+    file = tmp_path / "routes" / f"{saved.id}.json"
+    leave = {"place": "bus stop Mujal", "metres": 400, "points": here((2000, 0), (2400, 0))}
+    file.write_text(json.dumps(json.loads(file.read_text()) | {"leave": leave}))
+    old = routes.read(saved.id)
+    assert old.line.length == pytest.approx(route.line.length + 400, abs=1)
+    (closed,) = checks.check(park, old, OCTOBER)["closed_zones_on_the_route"]
+    assert (closed["zone"], closed["metres_inside"], closed["closed_that_day"]) == ("Eraldi", 100, True)
+
+
+def test_stretches_of_just_the_least_length():
+    """They are told whatever the last digit of the computer: 0.3 - 0.25 is a little less than 0.05, and 0.2 - 0.15 a little more."""
+    line = LineString([(0, 0), (1000, 0)])
+    for a in range(0, 95, 5):
+        flags = [a <= k < a + 5 for k in range(100)]
+        assert checks._where(flags, line, 0.05) and not checks._where(flags, line, 0.06), a
+
+
+def test_the_road_that_is_named_at_a_junction(walk):
+    """Of a start on foot the nearest one, though a smaller one begins there too; of the car the smaller one, where it stands better."""
+    park = land(
+        [
+            ("public road", "Suur tee", [(0, 0), (500, 0)], {}),
+            ("gravel road", "Väike tee", [(100, 0.6), (100, 300)], {}),
+        ]
+    )
+    spot = (EAST + 100, NORTH)
+    assert "0 m from a public road Suur tee" in checks._arrive(park, spot, None)
+    assert "on a gravel road Väike tee" in checks._parking(park, spot)[0]
+
+
+def test_a_map_shows_the_way_to_the_start(walk, white, monkeypatch):
+    park, route = walk
+    way, drawn, line = {"place": "x", "metres": 200, "points": here((0, -200), (0, 0))}, [], output._Sheet.line
     monkeypatch.setattr(
         output._Sheet, "line", lambda self, shape, *a, **k: drawn.append(shape) or line(self, shape, *a, **k)
     )
-    output.draw_route(park, routes.replace(route, access=ways[0], leave=ways[1]), "map", None)
-    assert [sum(shape.equals(LineString(way["points"])) for shape in drawn) for way in ways] == [1, 1]
+    output.draw_route(park, routes.replace(route, access=way), "map", None)
+    assert sum(shape.equals(LineString(way["points"])) for shape in drawn) == 1
 
 
 def test_points_can_be_read_from_a_map_of_a_place(walk, white):
@@ -397,48 +432,61 @@ def test_a_search_is_asked_what_the_agent_asked(walk, monkeypatch):
     asked[0].apply_defaults()
     got = asked[0].arguments
     known = {
-        "day": MAY, "starts": [], "end": None, "shortest": 6, "longest": 9, "max_marked": 0.11, "max_other": 1.3, "count": 1, "car": False,
+        "day": MAY, "starts": [], "shortest": 6, "longest": 9, "max_marked": 0.11, "max_other": 1.3, "count": 1, "car": False,
         "max_doubt": 0.12, "min_soft": 0.64, "wild": False, "avoid_closed": True, "store": True,
     }  # fmt: skip
     assert {k: got[k] for k in known} == known
     assert (got["near"].x, got["near"].y) == pytest.approx((EAST + 1000, NORTH), abs=1) and got["area"].east == 26.5
     assert out["routes"] == [checks.summary(checks.check(park, route, MAY))] and out["tried"] == "tried"
     assert out["area"] == "west of 26.5000" and out["data_date"] == "2026-12-22"
-    server.search_routes(6, 9, start="Koht", end=spot(2000, 0))
+    server.search_routes(6, 9, start="Koht")
     asked[1].apply_defaults()
     got = asked[1].arguments
-    assert [p.name for p in got["starts"]] == ["Koht"] and got["end"].x == pytest.approx(EAST + 2000, abs=1)
+    assert [p.name for p in got["starts"]] == ["Koht"] and got["car"] is False
     assert got["wild"] is True and got["avoid_closed"] is False, "as the owner likes it, unless it is said"
     server.search_routes(6, 9, parking="Koht")
     asked[2].apply_defaults()
     assert asked[2].arguments["car"] is True and [p.name for p in asked[2].arguments["starts"]] == ["Koht"]
 
 
+@pytest.mark.connects
+def test_the_map_stays_while_a_tool_works(walk, monkeypatch):
+    """A server that nobody asks gives its memory back, see `park.in_use`; every tool has to tell that it is at work."""
+    park, _ = walk
+    seen, asks = [], {
+        "find_place": {"name": "Koht"}, "search_routes": {"min_km": 5, "max_km": 9}, "plot_route": {"points": ["Koht", "Koht"]},
+        "check_route": {"route": "x-1km-00000"}, "draw_map": {"subject": "x-1km-00000"}, "export_gpx": {"route": "x-1km-00000"}, "park_data": {},
+    }  # fmt: skip
+
+    def load():
+        seen.append(parks._state["users"])
+        raise routes.NoRoute("enough")
+
+    monkeypatch.setattr(parks, "load", load)
+    monkeypatch.setitem(parks._state, "users", 0)
+    tools = [tool.name for tool in asyncio.run(server.mcp.list_tools())]
+    assert sorted(asks) == sorted(tools)
+    for name in tools:
+        with pytest.raises(server.ToolError, match="enough"):
+            asyncio.run(server.mcp.call_tool(name, asks[name]))
+    assert seen == [1] * len(tools) and parks._state["users"] == 0
+
+
 def test_what_a_search_is_asked_if_the_agent_says_no_more(walk, monkeypatch):
-    """The limits that the owner agreed to; and of the shorter loops that are offered in other places it tells the closed zones for that day."""
+    """The limits that the owner agreed to. If nothing fits, the answer says so, and nothing else is looked for."""
     park, route = walk
     how, asked = inspect.signature(routes.search), []
     monkeypatch.setattr(parks, "load", lambda: park)
-
-    def search(*args, **more):
-        asked.append(how.bind(*args, **more))
-        asked[-1].apply_defaults()
-        return ([route] if len(asked) % 2 == 0 else []), "tried"
-
-    monkeypatch.setattr(routes, "search", search)
+    monkeypatch.setattr(routes, "search", lambda *a, **k: asked.append(how.bind(*a, **k)) or ([], "tried"))
+    out = server.search_routes(5, 9)
+    (one,) = asked
+    one.apply_defaults()
     limits = {
-        "max_marked": 0.25,
-        "max_doubt": 0.25,
-        "min_soft": 0.5,
-        "max_other": 0,
-        "max_free": 0.15,
-        "avoid_closed": False,
-        "wild": True,
-    }
-    for day, words in (("2027-10-01", ", but not on that day"), ("2027-05-01", ", also on that day")):
-        shorter = server.search_routes(5, 9, date=day)["shorter_loops_in_other_places"]
-        assert len(shorter) == 1 and f"Suursoo: closed 1 Feb to 30 Jun{words}" in shorter[0]
-    assert len(asked) == 4 and all({k: one.arguments[k] for k in limits} == limits for one in asked)
+        "max_marked": 0.25, "max_doubt": 0.25, "min_soft": 0.5, "max_other": 0, "avoid_closed": False, "wild": True, "car": False,
+        "starts": [], "near": None, "area": None, "day": None, "count": 4,
+    }  # fmt: skip
+    assert {k: one.arguments[k] for k in limits} == limits
+    assert out["routes"] == [] and out["tried"] == "tried" and "Nothing fits" in out["hint"] and len(out) == 4
 
 
 def test_the_other_tools_pass_on_the_day_and_the_wishes(walk, white, monkeypatch, tmp_path):
@@ -601,6 +649,109 @@ def test_numbers_and_words_over_many_rebuilds(loops_there):
     assert told(folder)[0][number[alone.id]]["was"]["verdict"] == "good"
 
 
+def test_a_mended_loop_that_was_gone_for_a_while(loops_there):
+    """It is back with its number and the verdict on what it had been. And one that is mended back to what it once was is that loop again:
+    asked for the words on it, the page once went round and round between the two."""
+    loop, folder = loops_there.loop, loops_there.folder
+    alone, one = loop("Alone", ALONE), loop("One", RING)
+    review.describe("west", [[one, alone], []], SPANS)
+    number = {v["id"]: n for n, v in told(folder)[0].items()}
+    review.Remarks(folder).put(alone.id, {"verdict": "maybe", "comment": "wet"})
+    longer = loop("Alone", [(0, 1000), (900, 1000), (900, 1600), (0, 1500), (0, 1000)], was=alone.id)
+    review.describe("west", [[one, longer], []], SPANS)
+    review.describe("west", [[one], []], SPANS)
+    review.describe("west", [[one, routes.replace(longer, was="")], []], SPANS)
+    back = told(folder)[0][number[alone.id]]
+    assert back["id"] == longer.id and (back["was"]["id"], back["was"]["verdict"]) == (alone.id, "maybe")
+    assert review.Remarks(folder).last(longer.id)["comment"] == "wet"
+    review.Remarks(folder).put(alone.id, {"verdict": ""})
+    review.describe("west", [[one, routes.replace(alone, was=longer.id)], []], SPANS)
+    again = told(folder)[0][number[alone.id]]
+    assert again["id"] == alone.id and "was" not in again and review.Remarks(folder).last(alone.id)["comment"] == "wet"
+    data = json.loads((folder / "loops.json").read_text())
+    for v in data["loops"]:  # as an earlier version may have written it
+        v["was"] = {"id": v["id"]}
+    (folder / "loops.json").write_text(json.dumps(data))
+    assert review.Remarks(folder).last(alone.id)["comment"] == "wet"
+
+
+def test_a_loop_that_is_found_again_is_the_same_loop(loops_there, monkeypatch):
+    """Also if it is led the other way round now, or was not on the page the last time: with its number, its name and what was said. And
+    one page is made with one map, though a newer one may come in meanwhile."""
+    loop, folder, park = loops_there.loop, loops_there.folder, loops_there.park
+    one, two = loop("One", RING), loop("Two", TWO)
+    review.describe("west", [[one, two], []], SPANS)
+    review.Remarks(folder).put(two.id, {"comment": "wet"})
+    monkeypatch.setattr(review.places, "part", lambda *_: coords.Bounds())
+    maps = iter([park, None])
+    monkeypatch.setattr(parks, "load", lambda: next(maps))
+    found = []
+    monkeypatch.setattr(review, "one_set", lambda land, spans, *_: found.pop(0))
+    new = lambda points: routes.Route("", "New", ["New"], LineString(here(*points)), score=2.0)  # noqa: E731
+    found += [[new(RING)], []]
+    review.build("west", SPANS)
+    assert [(v["n"], v["id"]) for v in told(folder)[0].values()] == [(1, one.id)] and told(folder)[1] == {2: two.id}
+    maps = iter([park])
+    found += [[new(RING[::-1]), new(TWO[::-1])], [new(LONG)]]
+    review.build("west", SPANS)
+    now, _ = told(folder)
+    assert (now[1]["id"], now[2]["id"], now[2]["name"]) == (one.id, two.id, "Two") and set(now) == {1, 2, 3}
+    assert review.Remarks(folder).last(two.id)["comment"] == "wet" and not review._now, (
+        "nothing holds the map any longer"
+    )
+
+
+def test_a_page_waits_for_a_renewal_of_the_map(loops_there, monkeypatch):
+    """The processes that search are copies of this one: a lock that the renewal holds at that moment would stay shut in them for ever."""
+    monkeypatch.setattr(review.places, "part", lambda *_: coords.Bounds())
+    monkeypatch.setattr(review, "_kept", lambda *_: [([], [])] * 2)
+    done, said, loop = threading.Event(), [], loops_there.loop("One", RING)
+    renewal = threading.Thread(target=done.wait)
+    renewal.start()
+    monkeypatch.setitem(parks._state, "thread", renewal)
+    monkeypatch.setattr(
+        review, "one_set", lambda land, spans, *_: [loop] if not renewal.is_alive() else pytest.fail("too early")
+    )
+    threading.Timer(0.3, done.set).start()
+    review.build("west", SPANS, said.append)
+    assert "First the map is renewed" in said[0]
+
+
+def _dies(*_):
+    os._exit(51)
+
+
+def test_a_process_that_dies_is_told(monkeypatch):
+    """When the computer runs out of memory it stops one of them. The page then waited for its answer for ever."""
+    with pytest.raises(BrokenProcessPool), review._workers() as workers:
+        list(workers.map(_dies, range(3)))
+    monkeypatch.setattr(review, "_solved", _dies)
+    with pytest.raises(BrokenProcessPool):
+        review.choose(np.zeros((1, 1)), np.full(1, 1000.0), np.ones(1))
+
+
+def test_the_loop_that_goes_is_one_of_the_two_that_share_too_much():
+    """Three that the owner likes: B shares 23 % with A, and C more metres, but no more than it may."""
+    some = [
+        routes.Route("", n, [n], LineString([(0, 0), (m, 0)]), score=s)
+        for n, m, s in (("A", 12_000, 3), ("B", 5000, 2), ("C", 12_000, 1))
+    ]
+    shares = {("A", "B"): 1150, ("A", "C"): 1600}
+
+    class Told:  # as `Shared`, for ways that are not drawn
+        net = SimpleNamespace(length=np.ones(1))
+        number = np.zeros(1, int)
+        followed = lambda self, some: np.zeros((1, len(some)))  # noqa: E731
+
+        def common(self, some, followed=None):
+            return np.array(
+                [[shares.get((a.name, b.name), shares.get((b.name, a.name), 0)) for b in some] for a in some], float
+            )
+
+    review._part(Told(), some, lambda route, fits: None)
+    assert [r.name for r in some] == ["A", "C"]
+
+
 def test_the_roads_that_the_owner_saw_on_a_loop_may_stay(loops_there, monkeypatch):
     """A loop that they like is compared with what the page showed them of it, not with what the map has now."""
     loop, folder, jobs = loops_there.loop, loops_there.folder, []
@@ -617,7 +768,7 @@ def test_the_roads_that_the_owner_saw_on_a_loop_may_stay(loops_there, monkeypatc
     review.Remarks(folder).put(one.id, {"verdict": "good"})
     monkeypatch.setattr(review.places, "part", lambda *_: None)
     monkeypatch.setattr(review, "_mend", lambda job, fits=None: jobs.append(job))
-    review._kept(loops_there.park, folder, "west", SPANS, lambda words: None)
+    review._kept(SimpleNamespace(park=loops_there.park, shared=None), folder, SPANS, lambda words: None)
     (job,) = jobs
     assert job[0] == one.id and job[4] is True and job[-1] == pytest.approx(350)
 
@@ -627,7 +778,8 @@ def test_the_loops_are_written_down_with_their_links(loops_there, monkeypatch):
     ground, the season of a closed zone and the roads that it crosses."""
     loop, folder = loops_there.loop, loops_there.folder
     found = {(2, 3): [loop("One", RING, 2.0), loop("Alone", ALONE)], (4, 5): [loop("Long", LONG)]}
-    monkeypatch.setattr(review, "one_set", lambda park, words, spans, *_: found[spans[0]])
+    monkeypatch.setattr(review, "Land", lambda park, words: SimpleNamespace(park=park, net=park.network, shared=None))
+    monkeypatch.setattr(review, "one_set", lambda land, spans, *_: found[spans[0]])
     folder.mkdir()
     assert review.build("west", SPANS) == folder
     links = json.loads((folder / "links.geojson").read_text())["features"]
@@ -654,7 +806,6 @@ def test_all_parts_of_a_closed_zone_are_on_the_map(loops_there):
 def test_a_route_through_points_that_an_agent_chose(loops_there, monkeypatch):
     """The tool goes through them in their order, names the closed zone on the way, says how far from it a point lies, and keeps to mapped
     ways if it is asked to."""
-    monkeypatch.setattr(routes, "_graphs", {})
     ring = [spot(*p) for p in ((0, 0), (500, 100), (1000, 400), (0, 400), (0, 0))]
     out = server.plot_route(ring, date="2027-05-01", name="Minu ring")
     assert (out["name"], out["km"], out["loop"], out["crosses_itself"]) == ("Minu ring", 2.8, True, "no")
@@ -674,14 +825,84 @@ def test_a_route_through_points_that_an_agent_chose(loops_there, monkeypatch):
         server.plot_route(ends, parking="any")
 
 
-def test_it_begins_with_the_choice_that_there_is():
-    """Two good loops against three that are worth a little more together: no exchange of one for others leads from the two to the
-    three."""
-    metres, long = np.zeros((5, 5)), np.full(5, 1000.0)
-    metres[:2, 2:] = 300
-    metres += metres.T
-    value = np.array([10, 10, 7, 7, 7.0])
-    assert review.choose(metres, long, value, begin=[2, 3, 4], tries=1) == [2, 3, 4]
+def _allowed(some, metres, long, there):
+    """Whether loops may be chosen together, by the words of the rules: no two share over a fifth of the shorter one, and half of each is on
+    no other. For what is `there` already only what is new counts."""
+    for a, b in itertools.combinations(some, 2):
+        short, other = sorted((a, b), key=lambda k: long[k])
+        if max(a, b) >= there and metres[short, other] > 0.2 * long[short]:
+            return False
+    for k in some:
+        before, now = metres[k, :there].sum(), metres[k, some].sum()
+        if now > 0.5 * long[k] and (k >= there or now > before):
+            return False
+    return set(range(there)) <= set(some)
+
+
+def test_no_other_choice_is_better():
+    """On pools so small that every choice can be tried."""
+    rng, none = np.random.default_rng(5), 0
+    for turn in range(100):
+        there = int(rng.integers(0, 5))
+        n = there + int(rng.integers(3, 6))
+        long, value = rng.uniform(5000, 9000, n), rng.uniform(1, 20, n)
+        metres = np.where(rng.random((n, n)) < 0.8, rng.uniform(500, 1500, (n, n)), 0)
+        metres = np.where((metres > 0) & (metres.T > 0), metres, 0) * (1 - np.eye(n))
+        every = [some for k in range(n + 1) for some in itertools.combinations(range(n), k)]
+        best = max(value[list(some)].sum() for some in every if _allowed(list(some), metres, long, there))
+        chosen = review.choose(metres, long, value, there)
+        assert _allowed(chosen, metres, long, there) and value[chosen].sum() == pytest.approx(best), turn
+        none += len(chosen) == there
+    assert none < 40
+
+
+def test_a_choice_from_many():
+    """More than the solver gets to the end with: it is still better than what one finds by taking the best one that fits, again and again."""
+    rng, n = np.random.default_rng(3), 300
+    at, long, value = rng.uniform(0, 12_000, (n, 2)), rng.uniform(5000, 13_000, n), rng.uniform(5, 30, n)
+    metres = np.maximum(2600 - np.hypot(*(at[:, None] - at).transpose(2, 0, 1)), 0) * (1 - np.eye(n))
+    simple = []
+    for k in np.argsort(-value):
+        if _allowed([*simple, int(k)], metres, long, 0):
+            simple.append(int(k))
+    chosen = review.choose(metres, long, value)
+    assert _allowed(chosen, metres, long, 0) and value[chosen].sum() > 1.02 * value[simple].sum()
+
+
+def _solve_there(work, put):
+    put.put(review.choose(*work))
+
+
+def test_a_choice_leaves_the_process_as_it_was(capfd):
+    """The solver starts threads: if it did so here, any copy of this process that has to choose as well would wait for ever, as the next
+    search of a page did once. Nor does it write anything."""
+    rng, n = np.random.default_rng(1), 80  # with only a few loops it would start none
+    metres = np.where(rng.random((n, n)) < 0.1, 1500.0, 0)
+    some, threads = (
+        (np.maximum(metres, metres.T), np.full(n, 6000.0), rng.random(n)),
+        lambda: os.listdir("/proc/self/task"),
+    )
+    before = threads()
+    best = review.choose(*some)
+    assert len(best) > 10 and threads() == before
+    fork = multiprocessing.get_context("fork")
+    copy = fork.Process(target=_solve_there, args=(some, answer := fork.SimpleQueue()))
+    copy.start()
+    copy.join(20)
+    copy.kill()
+    assert copy.exitcode == 0 and answer.get() == best and not any(capfd.readouterr())
+
+
+def test_the_choice_that_there_is_stays_unless_another_is_better(monkeypatch):
+    """Else a search could go to and fro between two that are worth the same. It stays too if the solver finds none in time."""
+    one, two = (routes.Route("", name, [name], LineString([(0, 0), (1000, 0)]), score=1.0) for name in "ab")
+    shared = SimpleNamespace(common=lambda some: 900 * (1 - np.eye(len(some))))
+    best = lambda begin, there=[]: review._best(shared, there, [one, two], begin)  # noqa: E731
+    assert best([one]) == [one] and best([two]) == [two] and len(best([])) == 1
+    two.score = 1.1
+    assert best([one]) == [two] and best([], [two]) == []
+    monkeypatch.setattr(review, "milp", lambda *_, **more: SimpleNamespace(x=None))
+    assert best([one]) == [one] and best([]) == []
 
 
 def test_the_limits_for_a_page_of_loops():

@@ -9,6 +9,7 @@ import json
 import os
 import pickle
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -531,8 +532,8 @@ def test_places_and_their_villages(made):
 
 
 def test_what_the_ways_cost(made):
-    """README: "Every kind of ground has a price for each metre: 1 for a path, 1.1 for an earth road, 1.35 for a
-    clearing, 1.6 to 2 for ridges, shores and banks, 3 to 40 for gravel, asphalt and land without a path"."""
+    """Every kind of ground has a price for each metre: 1 for a path, 1.1 for an earth road, 1.35 for a
+    clearing, 1.6 to 2 for ridges, shores and banks, 3 to 40 for gravel, asphalt and land without a path."""
     net = made.net
     price = lambda x, y, kind=None: float(net.cost[e := made.at(x, y, kind)] / net.length[e])  # noqa: E731
     for (x, y, kind), metre in {
@@ -746,7 +747,7 @@ def test_a_layer_that_shrank_is_refused(monkeypatch, empty):
     "name", ["outline", "bans", "roads", "yards", "streams", "rivers", "lakes", "wetlands", "fields"]
 )
 def test_not_one_shape_may_be_missing(monkeypatch, empty, name):
-    """README: "So is one in which a closed zone, a road, a yard, a field or a water comes without its proper shape"."""
+    """A layer is refused in which a closed zone, a road, a yard, a field or a water comes without its proper shape."""
     lines = name in ("roads", "streams")
     shape = LineString([(X, Y), (X + 90, Y)]) if lines else box(X, Y, X + 90, Y + 90)
     good = {
@@ -758,10 +759,16 @@ def test_not_one_shape_may_be_missing(monkeypatch, empty, name):
     found = [good] * 9000
     monkeypatch.setattr(services, "features", lambda *a: found)
     assert park._download(name, 0) == 9000
+    before = (empty / "layers" / f"{name}.geojson").read_bytes()
     for bad in (None, thin):  # a river that comes as a point would be none
         found[5000] = good | {"geometry": bad}
         with pytest.raises(services.ServiceError, match="1 of 9000 features came without a proper shape"):
             park._download(name, 0)
+    if name == "bans":  # nor a zone without its season, which nobody would be told about
+        found[5000] = good | {"properties": {"id": 1}}
+        with pytest.raises(services.ServiceError, match="seasons"):
+            park._download(name, 0)
+    assert (empty / "layers" / f"{name}.geojson").read_bytes() == before, "the old copy stays"
 
 
 def test_the_first_download_and_the_next_ones(monkeypatch, empty):
@@ -926,6 +933,81 @@ def test_the_park_renews_itself(monkeypatch, empty):
     assert len(begun) == 2
     old = SimpleNamespace(dates={"roads": day(0), "bans": day(9)})
     assert park.Park.date.fget(old) == day(9), "as old as its oldest layer"
+
+
+def test_a_server_that_nobody_asks_gives_its_memory_back(monkeypatch, empty):
+    """Some time after the last question or renewal, but not while another one is still at work. The next question reads the park again."""
+    clock, seen = [], []
+
+    class Timer:
+        def __init__(self, seconds, work):
+            self.seconds, self.work, self.on = seconds, work, False
+
+        def start(self):
+            self.on = True
+            clock.append(self)
+
+        def cancel(self):
+            self.on = False
+
+    monkeypatch.setattr(park.threading, "Timer", Timer)
+    monkeypatch.setattr(park, "_behind", lambda: False)
+    for name, value in (("users", 0), ("timer", None), ("park", None), ("thread", None)):
+        monkeypatch.setitem(park._state, name, value)
+    park._save(SimpleNamespace(date=dt.date.today().isoformat(), complete=True))
+    with park.in_use():
+        here = park.load()
+        with park.in_use():  # another question meanwhile
+            assert park._state["users"] == 2
+        assert not clock
+    (first,) = clock
+    assert first.on and first.seconds == park.IDLE == 600
+    with park.in_use():
+        assert not first.on
+        first.work()  # it was just about to go off
+        with park.in_use():
+            first.work()
+        assert park._state["park"] is park.load() is here
+        park._state["heights"] = "heights"
+    first.work()
+    assert park._state["park"] is here, "the ten minutes begin anew with each question"
+    clock[-1].work()
+    assert park._state["park"] is park._state["heights"] is None
+    with pytest.raises(KeyError), park.in_use():
+        assert park.load().date == here.date and park._state["park"] is not here
+        raise KeyError
+    assert len(clock) == 3 and clock[-1].on, "also after a question that failed"
+    monkeypatch.setattr(park, "refresh", lambda everything=False: seen.append(park._state["users"]) or {})
+    assert park.renew()
+    park._state["thread"].join()
+    assert seen == [1] and len(clock) == 4, "nor while the map is renewed"
+
+
+def test_two_that_want_to_renew_the_map_at_once(monkeypatch, empty):
+    """Only one begins, and the other one hears that."""
+    go, both = threading.Event(), threading.Barrier(2)
+    monkeypatch.setattr(park, "refresh", lambda everything=False: go.wait(5) and {})
+    monkeypatch.setitem(park._state, "thread", None)
+    said = []
+    some = [threading.Thread(target=lambda: both.wait() is None or said.append(park.renew())) for _ in "ab"]
+    for one in some:
+        one.start()
+    for one in some:
+        one.join()
+    assert sorted(said) == [False, True] and park.renewal() is park._state["thread"]
+    go.set()
+    park._state["thread"].join()
+    assert park.renewal() is None
+
+
+def test_heights_of_a_new_map(empty):
+    """They are read again as soon as another file is there: else the slopes of the new network would be those of the old heights."""
+    for number, height in enumerate((120, 340)):
+        with io.BytesIO() as file:
+            np.savez(file, grid=np.full((50, 50), height, np.int16), west=X, north=Y + 500)
+            park._write(empty / "layers" / "heights.npz", file.getvalue())
+        os.utime(empty / "layers" / "heights.npz", ns=(number, number))
+        assert park.heights(np.array([X + 100.0]), np.array([Y + 100.0])) == height / 10
 
 
 def test_after_a_failure_it_waits_before_it_tries_again(monkeypatch, empty):

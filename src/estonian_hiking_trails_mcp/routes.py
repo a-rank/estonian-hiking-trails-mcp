@@ -23,6 +23,7 @@ from scipy.spatial import cKDTree
 from shapely.geometry import LineString, Point
 
 from . import coords, loops
+from .loops import steps, trail
 from .park import DATA, MAJOR, ROADS, SHORT_CUT, SOFT, WADE, WAY_NAMES, WILD, Park, Place, _write
 
 SNAP = 300  # metres from a given point to the nearest way
@@ -31,8 +32,7 @@ MARKED, WALKED, PRIVATE, LOUD = 0.25, 0.75, 0.125, 0.25  # search only: how much
 # grown over. And the ways that only OpenStreetMap has, because the base map shows nothing there.
 DOUBT, GROWN_OVER, NOT_ON_THE_MAP = 1.25, 1.4, 1.3
 TOLL = 3000.0  # plot only: metres of detour that it is worth to keep off each point of the way already walked
-TURNS = 1500  # turning points tried in one search for routes to an end, shared by all starts
-FIRST = 400  # the same for loops from given starts, which are made better afterwards
+FIRST = 400  # turning points tried in one search, shared by all starts
 SEEDS = 80  # so many of the loops found there are made better at most, each time that it looks
 HOPELESS = 4  # after so many loops through one point that can't keep the rules, and none that can, it is left
 ROUNDS = (
@@ -76,7 +76,6 @@ class Route:
     via: list[str]
     line: LineString  # EPSG:3301
     access: dict | None = None  # the way from a stop or the car to the start: place, metres, off_forest_ways, points
-    leave: dict | None = None  # the same from the end of a route from A to B
     car: tuple[float, float] | None = None  # where the car stands, EPSG:3301
     remark: str = ""  # what the check should tell about where the line comes from
     score: float = 0.0  # how good the search finds it; not saved
@@ -115,9 +114,8 @@ def same_ground(line: LineString) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         apart = np.minimum(apart, then + line.length - at[j] + open_)  # the short way round
     back = (apart > 1) & (gap < 0.16 * apart)  # else it is the same leg, the next one, or the first one of a loop
     j, then, gap = j[back], then[back], gap[back]
-    order = np.lexsort((gap, j))
-    now, first = np.unique(j[order], return_index=True)
-    return then[order][first], at[now], gap[order][first]
+    now, best = coords.nearest(j, gap)
+    return then[best], at[now], gap[best]
 
 
 def walked_again(line: LineString) -> float:
@@ -151,21 +149,50 @@ def meets_itself(line: LineString, least: float = 20) -> list[tuple[float, float
     return sorted(out)
 
 
-class Graph:
-    """Some of the ways as a sparse matrix, with a cost for each. Points snap only to its largest connected part."""
+class _Ways:
+    """Ways between `size` points as a sparse matrix, each from a to b and back, and trees of the cheapest ones."""
 
-    def __init__(self, net, use: np.ndarray, cost: np.ndarray):
-        self.net, self.use, self.cost = net, use, cost
-        e = np.flatnonzero(use)
-        a, b = net.ends[e].T
-        n = len(net.nodes)
-        rows, columns, edges = np.r_[a, b], np.r_[b, a], np.r_[e, e]
+    def __init__(self, a: np.ndarray, b: np.ndarray, cost: np.ndarray, length: np.ndarray, size: int):
+        rows, columns, self.size = np.r_[a, b], np.r_[b, a], size
         order = np.lexsort((columns, rows))
-        self.rows, self.columns, self.edges = rows[order], columns[order], edges[order]
-        self.starts = np.r_[0, np.cumsum(np.bincount(rows, minlength=n))]
+        self.rows, self.columns, self.which = rows[order], columns[order], order % len(a)  # `which` way each step is
+        self.starts = np.r_[0, np.cumsum(np.bincount(rows, minlength=size))]
+        self.cost, self.length = cost[self.which], length[self.which]
         # Cost and length travel in one number, the cost in its high digits and the length in its low ones, so that one
         # run gives both. Decimetres of up to 200 km fit in the low 21 bits, and the sum stays exact in a float.
-        self.weights = np.round(cost[self.edges] * 10) * PACK + np.round(net.length[self.edges] * 10)
+        self.weights = np.round(self.cost * 10) * PACK + np.round(self.length * 10)
+
+    def _matrix(self, weights):
+        return csr_matrix((weights, self.columns, self.starts), shape=(self.size, self.size))
+
+    @staticmethod
+    def _unpack(packed) -> tuple[np.ndarray, np.ndarray]:
+        reached = np.isfinite(packed)
+        cost, length = np.divmod(np.where(reached, packed, 0), PACK)
+        return np.where(reached, cost / 10, np.inf), np.where(reached, length / 10, np.inf)
+
+    def tree(self, sources, limit: float = np.inf, shut: list[int] = (), toll: float = np.inf):
+        """Cheapest ways from each source: cost, length in metres, and the node before each node. A step to or from a
+        `shut` node costs `toll` more; without a toll there is none."""
+        weights = self.weights
+        if len(shut):
+            closed = np.zeros(self.size, dtype=bool)
+            closed[shut] = True
+            weights = np.where(closed[self.rows] | closed[self.columns], weights + toll * 10 * PACK, weights)
+        packed, before = dijkstra(
+            self._matrix(weights), indices=sources, limit=limit * 10 * PACK, return_predecessors=True
+        )
+        return *self._unpack(packed), before
+
+
+class Graph(_Ways):
+    """Some of the ways of the network, with a cost for each. Points snap only to its largest connected part."""
+
+    def __init__(self, net, use: np.ndarray, cost: np.ndarray):
+        e = np.flatnonzero(use)
+        a, b = net.ends[e].T
+        super().__init__(a, b, cost[e], net.length[e], len(net.nodes))
+        self.net, self.use, self.cost, self.edges = net, use, cost, e[self.which]
         _, self.part = connected_components(self._matrix(self.weights), directed=False)
         self.nodes = np.flatnonzero(self.part == np.bincount(self.part[a], net.length[e]).argmax())
         self.near = cKDTree(net.nodes[self.nodes])
@@ -174,9 +201,8 @@ class Graph:
     def block(self) -> np.ndarray:
         """For each edge the number of its block, or -1. Any two edges of a block lie on a loop that passes no point
         twice; dead ends and single links between blocks lie on none. (Tarjan's algorithm, without recursion.)"""
-        use, ends, n = self.use.copy(), self.net.ends, len(self.net.nodes)
-        while (dead := use & (np.bincount(ends[use].ravel(), minlength=n)[ends] == 1).any(1)).any():
-            use &= ~dead
+        n = len(self.net.nodes)
+        use = loops.without_dead_ends(self.net.ends, self.use, n)
         keep = use[self.edges]
         rows, columns, edges = self.rows[keep], self.columns[keep].tolist(), self.edges[keep].tolist()
         first = np.r_[0, np.cumsum(np.bincount(rows, minlength=n))].tolist()
@@ -221,14 +247,6 @@ class Graph:
         size = np.bincount(self.block[e], self.net.length[e])
         return [np.unique(self.net.ends[e[self.block[e] == b]]) for b in np.flatnonzero(size >= least)]
 
-    def ring(self, least: float) -> np.ndarray:
-        """The same nodes, all together."""
-        return np.unique(np.concatenate([np.array([], dtype=int), *self.rings(least)]))
-
-    def _matrix(self, weights):
-        n = len(self.net.nodes)
-        return csr_matrix((weights, self.columns, self.starts), shape=(n, n))
-
     def joined(self, goals: np.ndarray) -> np.ndarray:
         """The nodes from which one gets to one of the `goals`, and these themselves."""
         return np.flatnonzero(np.isin(self.part, self.part[goals]))
@@ -237,25 +255,6 @@ class Graph:
         """The nearest node of the open network, and how far it is."""
         distance, i = self.near.query((x, y))
         return (int(self.nodes[i]) if distance <= within else None), float(distance)
-
-    @staticmethod
-    def _unpack(packed) -> tuple[np.ndarray, np.ndarray]:
-        reached = np.isfinite(packed)
-        cost, length = np.divmod(np.where(reached, packed, 0), PACK)
-        return np.where(reached, cost / 10, np.inf), np.where(reached, length / 10, np.inf)
-
-    def tree(self, sources, limit: float = np.inf, shut: list[int] = (), toll: float = np.inf):
-        """Cheapest ways from each source: cost, length in metres, and the node before each node. A step to or from a
-        `shut` node costs `toll` more; without a toll there is none."""
-        weights = self.weights
-        if len(shut):
-            closed = np.zeros(len(self.net.nodes), dtype=bool)
-            closed[shut] = True
-            weights = np.where(closed[self.rows] | closed[self.columns], weights + toll * 10 * PACK, weights)
-        packed, before = dijkstra(
-            self._matrix(weights), indices=sources, limit=limit * 10 * PACK, return_predecessors=True
-        )
-        return *self._unpack(packed), before
 
     def nearest(self, sources, limit: float):
         """For each node the way from the nearest source: cost, length, the node before it, and that source."""
@@ -268,24 +267,7 @@ class Graph:
         )
         return *self._unpack(packed), before, source
 
-    def trail(self, before, a: int, b: int) -> list[int]:
-        """The nodes from a to b in a tree that starts at a."""
-        out = [b]
-        while b != a:
-            b = int(before[b])
-            out.append(b)
-        return out[::-1]
 
-    def leading(self, node: int) -> list[int]:
-        """The edges from a node that a route may use."""
-        return self.edges[self.starts[node] : self.starts[node + 1]].tolist()
-
-    def ways(self, nodes: list[int]) -> list[int]:
-        """The edges between nodes that follow each other."""
-        return [self.net.between[a, b] for a, b in zip(nodes, nodes[1:])]
-
-
-_graphs: dict[tuple, Graph] = {}
 _making = threading.Lock()
 
 
@@ -311,25 +293,23 @@ def closed_zones(park: Park, day: dt.date | None) -> int:
     return sum(1 << i for i, z in enumerate(park.zones) if z.closed_on(day))
 
 
-def graph(
-    park: Park, shut: int | None, kind: str, area: coords.Bounds | None = None, over: bool = False, wild: bool = True
-) -> Graph:
+def graph(park: Park, shut: int | None, kind: str, area: coords.Bounds | None = None, wild: bool = True) -> Graph:
     """The ways that a route may use. `shut` has the ban zones to keep out of; usually none, because the user decides
     about them. With an area only the ways entirely in it. Unless `wild`, only ways that a map has or the owner walked. Never
     over a field where the official map has no way, nor along a clearing behind a house.
 
     "any": all of them, for a route through given points. "search", for loops: forest ways and land that one can follow, roads and
-    paths of the official map past houses and over open land, and asphalt and gravel that no state road is, at their price. "forest",
-    for routes to an end: only the first of these, and "mixed": all ways. These three stay in the park and, unless `over`, on one side
-    of the major asphalt roads. Marked trails, ways without a second source and those that the base map lacks look longer than they
-    are. "access": all, for the way from a stop to a route.
+    paths of the official map past houses and over open land, and asphalt and gravel that no state road is, at their price. "forest":
+    only the first of these. These two stay in the park and on one side of the major asphalt roads. Marked trails, ways without a second
+    source and those that the base map lacks look longer than they are. "access": all, for the way from a stop to a route.
     """
     closed = shut or 0
-    key = (id(park), closed, kind, area, over, wild)
+    graphs, key = vars(park).setdefault("graphs", {}), (closed, kind, area, wild)  # they go when the park goes
     with _making:
-        if key not in _graphs:
-            for old in [k for k in _graphs if k[0] != id(park) or k[3]]:  # areas differ, and are quick to make again
-                del _graphs[old]
+        if key not in graphs:
+            # Areas differ, and are quick to make again. Of the others there are few, unless closed zones are to be kept out of.
+            for old in [k for k in graphs if k[2]] or list(graphs)[:-3]:
+                del graphs[old]
             net = park.network
             use = ~net.behind & net.off_fields & (net.zones & closed == 0)
             if kind == "access" or not wild:
@@ -342,8 +322,8 @@ def graph(
                 use &= net.good
             if kind == "search":
                 use &= net.good | net.official & SOFT[net.way] & ~net.gravelled | net.surfaced & ~MAJOR[net.way]
-            if kind in ("search", "forest", "mixed"):
-                use &= park.within & (park.quiet | over) & ~net.island
+            if kind in ("search", "forest"):
+                use &= park.within & park.quiet & ~net.island
                 use &= net.ford < WADE  # a river with no bridge ends every try
             if area:
                 use &= area.holds(*net.nodes.T)[net.ends].all(1)
@@ -355,10 +335,10 @@ def graph(
                 else net.cost * _unsure(net) * np.where(net.surfaced, 4, 1)  # as little of it as there can be
                 + np.where(park.quiet, 0, 800)  # crossing a major road is worth a detour of 800 m
                 if kind == "any"
-                else prices(net) * np.where(net.surfaced & (kind == "mixed"), 4, 1)
+                else prices(net)
             )
-            _graphs[key] = Graph(net, use, cost)
-        return _graphs[key]
+            graphs[key] = Graph(net, use, cost)
+        return graphs[key]
 
 
 def as_links(park: Park, use: np.ndarray, cost: np.ndarray, also: Collection[int] = ()) -> loops.Links:
@@ -374,49 +354,44 @@ def as_links(park: Park, use: np.ndarray, cost: np.ndarray, also: Collection[int
         "free": net.way == FREE,
         "soft": ~(net.good & SOFTEST[net.way]),
     }
-    return loops.Links(net, use, cost, park.asphalt <= DOOR, {TOO_MUCH[k]: v for k, v in dear.items()}, also)
+    dear = {TOO_MUCH[k]: v for k, v in dear.items()}
+    return loops.Links(net, use, cost, park.asphalt <= DOOR, dear, also, grounds(net))
 
 
-def tidy(net, edges: list[int], start: int, side: float) -> list[int]:
+def tidy(net, nodes: list[int], side: float) -> list[int]:
     """The route without short side trips: where it is back at the same point after less than `side` metres and has
     passed no sight there that the rest of the route misses."""
-    views = Counter(k for e in edges for k in net.sights[e])
-    out: list[int] = []
-    been = {start: 0}  # node: how many edges of `out` lead to it
-    nodes = [start]
-    for e in edges:
-        a, b = net.pairs[e]
-        node = b if a == nodes[-1] else a
-        out.append(e), nodes.append(node)
-        first = been.get(node)
-        if first is not None:
-            trip = out[first:]
-            if sum(net.metres[i] for i in trip) < side:
-                seen = Counter(k for i in trip for k in net.sights[i])
-                if all(views[k] > n for k, n in seen.items()):
-                    views -= seen
-                    for gone in nodes[first + 1 : -1]:
-                        if been.get(gone, 0) > first:
-                            del been[gone]
-                    del out[first:], nodes[first + 1 :]
-                    continue
+    views, out = Counter(k for e in steps(net, nodes) for k in net.sights[e]), nodes[:1]
+    been = {nodes[0]: 0}  # where each node stands in `out`, the last time
+    for node in nodes[1:]:
+        if (first := been.get(node)) is not None:
+            trip = steps(net, [*out[first:], node])
+            seen = Counter(k for e in trip for k in net.sights[e])
+            if sum(net.metres[e] for e in trip) < side and all(views[k] > n for k, n in seen.items()):
+                views -= seen
+                for gone in out[first + 1 :]:
+                    if been.get(gone, 0) > first:
+                        del been[gone]
+                del out[first + 1 :]
+                continue
         been[node] = len(out)
+        out.append(node)
     return out
 
 
-def line_of(net, edges: list[int], start: int) -> LineString:
-    """The edges as one line, each turned the way it is walked. A loop ends right where it begins."""
-    drawn = vars(net).setdefault("drawn", {})  # the points of the ways that were asked for
-    out: list[tuple[float, float]] = []
-    at = start
-    for e in edges:
+def line_of(net, nodes: list[int]) -> LineString:
+    """The ways between nodes as one line, each turned the way it is walked. Where two meet, the point of the first one counts. A loop
+    ends right where it begins."""
+    drawn, out = vars(net).setdefault("drawn", {}), []  # the points of the ways that were asked for
+    for e, a in zip(steps(net, nodes), nodes):
         if e not in drawn:
-            drawn[e] = net.lines[e].coords[:]
-        a, b = net.pairs[e]
-        points = drawn[e] if a == at else drawn[e][::-1]
-        out += points if not out else points[1:]
-        at = b if a == at else a
-    return LineString([*out[:-1], out[0]] if at == start else out)
+            drawn[e] = shapely.get_coordinates(net.lines[e])
+        points = drawn[e] if a == net.pairs[e][0] else drawn[e][::-1]
+        out.append(points[1:] if out else points)
+    points = np.concatenate(out)
+    if nodes[0] == nodes[-1]:
+        points[-1] = points[0]
+    return LineString(points)
 
 
 # ------------------------------------------------------------------------------------------------ through points
@@ -462,28 +437,26 @@ def plot(
         cost, _, before = g.tree(way[-1], shut=way[:-1], toll=TOLL)
         if not np.isfinite(cost[b]):
             raise NoRoute("No open way connects these points.")
-        way += g.trail(before, way[-1], b)[1:]
-    edges, start, stem = tidy(net, g.ways(way), way[0], 150), way[0], 0
-    if not edges:
+        way += trail(before, way[-1], b)[1:]
+    way, stem = tidy(net, way, 150), 0
+    if len(way) < 2:
         raise NoRoute(
             "The points lead out and back on the same short way, so that no route is left. Give points further apart."
         )
     if way[0] == way[-1]:
-        while stem < len(edges) // 2 and edges[stem] == edges[-1 - stem]:
+        while stem < len(way) // 2 and way[stem + 1] == way[-2 - stem]:
             stem += 1
-        if len(edges) - 2 * stem < 3:
+        if len(way) - 2 * stem < 4:
             stem = 0  # out and back all the way: there is no loop to set apart
-        for e in edges[:stem]:
-            start = next(n for n in net.pairs[e] if n != start)
-    line = line_of(net, edges[stem : len(edges) - stem], start)
+    line = line_of(net, way[stem : len(way) - stem])
     if line.length < 50:
         raise NoRoute(f"The points are only {line.length:.0f} m apart. Give points further apart.")
-    access = _way_there(net, edges[:stem], way[0], begin)
+    access = _way_there(net, way[: stem + 1], begin)
     walked = shapely.union_all([line, *([LineString(access["points"])] if access else [])])
     gaps = [walked.distance(Point(p.x, p.y)) for p in places]
     by = list(dict.fromkeys(n for n in names[1:-1] if n != names[0]))
     name = name or (f"{names[0]} loop by {', '.join(by)}" if way[0] == way[-1] else " - ".join(names))
-    return save(Route("", name, names, line, access, None, stands)), gaps
+    return save(Route("", name, names, line, access, stands)), gaps
 
 
 def _blocked_at(park: Park, p: Place, shut: int | None) -> str:
@@ -500,7 +473,7 @@ def _blocked_at(park: Park, p: Place, shut: int | None) -> str:
 
 
 EXACT = ("point", "address")  # places that mean one spot; all others stand for the land around them
-MAIN, PATH, OWN, RIDE, FREE = (WAY_NAMES.index(w) for w in ("main road", "path", "own track", "forest ride", "no path"))
+MAIN, OWN, RIDE, FREE = (WAY_NAMES.index(w) for w in ("main road", "own track", "forest ride", "no path"))
 LAND = np.isin(WAY_NAMES, WILD)
 SOFTEST = np.isin(WAY_NAMES, ("path", "earth road", "forest ride", "ridge"))  # at least half of a route is on these
 TOO_MUCH = {  # what can be wrong with a route
@@ -561,10 +534,31 @@ def _square(spots: np.ndarray, total: float, details=(15,)) -> float:
     return float(np.mean(out))
 
 
-def _longest_run(on: np.ndarray, length: np.ndarray, loop: bool, all_of: np.ndarray | None = None) -> float:
-    """Metres of the longest unbroken stretch of steps that are `on`; in a loop it may go over the start. With `all_of` only of the
+def grounds(net) -> np.ndarray:
+    """The metres of each edge, and how many of them are on each kind of ground that the rules speak of, see `Ground`."""
+    if "grounds" not in vars(net):
+        on = SOFTEST[net.way] & net.good, net.way == FREE, net.surfaced, ~net.good, net.marked, net.sure == 0
+        net.grounds = net.length[:, None] * np.stack([np.ones(len(net.length)), *on], axis=1)
+    return net.grounds
+
+
+class Ground(NamedTuple):
+    """How many metres of a loop are on what: in all, on paths, earth roads, rides and ridges, with no path, on asphalt or gravel, on that
+    and all other ground off the forest ways, on marked trails, and on ways that only one map shows."""
+
+    metres: float
+    soft: float
+    free: float
+    hard: float
+    other: float
+    marked: float
+    doubt: float
+
+
+def _longest_run(on: np.ndarray, length: np.ndarray, all_of: np.ndarray | None = None) -> float:
+    """Metres of the longest unbroken stretch of steps of a loop that are `on`; it may go over the start. With `all_of` only of the
     stretches in which this holds for every step."""
-    if loop and not on.all():
+    if not on.all():
         first = int(np.argmin(on))
         on, length = np.roll(on, -first), np.roll(length, -first)
         all_of = None if all_of is None else np.roll(all_of, -first)
@@ -575,11 +569,11 @@ def _longest_run(on: np.ndarray, length: np.ndarray, loop: bool, all_of: np.ndar
     return float(metres.max())
 
 
-def _jumps(at: list[float], total: float, loop: bool) -> int:
-    """How often a route gets over water with no bridge, which it meets `at` so many metres. Where ditches meet, one jump gets
+def _jumps(at: list[float], total: float) -> int:
+    """How often a loop gets over water with no bridge, which it meets `at` so many metres. Where ditches meet, one jump gets
     over all: over those up to `SAME_DITCH` metres from the first one, as the check tells it."""
     at, jumps, first = np.sort(at), 0, -np.inf
-    if loop and len(at):  # begun behind the widest gap
+    if len(at):  # begun behind the widest gap
         k = int(np.argmax(np.diff(at, prepend=at[-1:] - total)))
         at = np.r_[at[k:], at[:k] + total]
     for metres in at:
@@ -588,37 +582,53 @@ def _jumps(at: list[float], total: float, loop: bool) -> int:
     return jumps
 
 
-def _fords(net, edges: list[int], nodes: list[int], length: np.ndarray) -> list[float]:
-    """After how many metres of a route one gets over water of 2 m or more with no bridge."""
-    out, begin = [], (np.cumsum(length) - length).tolist()
-    for k in np.flatnonzero(net.ford[edges] >= 2):
-        e = edges[k]
-        out += [begin[k] + (m if net.pairs[e][0] == nodes[k] else net.metres[e] - m) for m in net.fords[e]]
-    return out
+class Facts:
+    """What a loop, given by its nodes, is like. Each thing is worked out when it is asked for."""
 
+    def __init__(self, net, nodes: list[int]):
+        self.net, self.nodes, self.edges = net, nodes, np.array(steps(net, nodes))
+        self.on, self.length = Ground(*grounds(net)[self.edges].sum(0).tolist()), net.length[self.edges]
 
-def _figures(net, edges: list[int], nodes: list[int]) -> dict:
-    e = np.array(edges)
-    length = net.length[e]
-    total = length.sum()
-    loop = nodes[0] == nodes[-1]
-    share = lambda values: float((length * values).sum() / total)  # noqa: E731
-    (x, y), hard = (net.nodes[nodes] - net.nodes[nodes[0]]).T, net.surfaced[e]
-    return {
-        "metres": float(total),
-        "soft": share(SOFTEST[net.way[e]] & net.good[e]),
-        "free": share(net.way[e] == FREE),
-        "free_run": _longest_run(net.way[e] == FREE, length, loop),
-        "hard": share(hard),
-        "hard_run": _longest_run(hard, length, loop),
-        "idle_run": _longest_run(hard, length, loop, ~net.needed[e]),
-        "other": share(~net.good[e]),
-        "marked": share(net.marked[e]),
-        "doubt": share(net.sure[e] == 0),
-        "ford": int(net.ford[e].max()),
-        "jumps": _jumps(_fords(net, edges, nodes, length), total, loop),
-        "area": abs(float(np.dot(x[:-1], y[1:]) - np.dot(x[1:], y[:-1]))) / 2 if loop else 0.0,
-    }
+    @property
+    def hard_run(self) -> float:
+        return _longest_run(self.net.surfaced[self.edges], self.length)
+
+    @property
+    def idle_run(self) -> float:
+        """On asphalt or gravel where neither a house nor a bridge asks for it."""
+        return _longest_run(self.net.surfaced[self.edges], self.length, ~self.net.needed[self.edges])
+
+    @property
+    def free_run(self) -> float:
+        return _longest_run(self.net.way[self.edges] == FREE, self.length)
+
+    @property
+    def ford(self) -> int:
+        """How wide the broadest water with no bridge is."""
+        return int(self.net.ford[self.edges].max())
+
+    @property
+    def fords(self) -> list[float]:
+        """After how many metres it gets over water of 2 m or more with no bridge."""
+        net, begin, out = self.net, np.r_[0, np.cumsum(self.length)].tolist(), []
+        for k in np.flatnonzero(net.ford[self.edges] >= 2):
+            e = self.edges[k]
+            out += [begin[k] + (m if net.pairs[e][0] == self.nodes[k] else net.metres[e] - m) for m in net.fords[e]]
+        return out
+
+    @property
+    def area(self) -> float:
+        """The land inside."""
+        x, y = (self.net.nodes[self.nodes] - self.net.nodes[self.nodes[0]]).T
+        return abs(float(np.dot(x[:-1], y[1:]) - np.dot(x[1:], y[:-1]))) / 2
+
+    @functools.cached_property
+    def line(self) -> LineString:
+        return line_of(self.net, self.nodes)
+
+    @functools.cached_property
+    def hooks(self) -> float:
+        return loops.hooks(*loops.evenly(shapely.get_coordinates(self.line)))
 
 
 @dataclass(frozen=True)
@@ -637,75 +647,86 @@ class Rules:
     pinch: float = PINCH  # metres that it has to stay away from its own path
     fits: Callable[[list[int]], bool] | None = None
 
-    def fault(self, net, nodes: list[int], edges: list[int], f: dict | None = None) -> str:
-        """What is wrong with a route, or nothing. What takes longest to find out comes last."""
-        if loop := nodes[0] == nodes[-1]:
-            nodes = loops.from_one_end(nodes)
-            edges = [net.between[pair] for pair in zip(nodes, nodes[1:])]
-        f = f or _figures(net, edges, nodes)
-        for wrong, name in (
-            (
-                f["hard_run"] > max(self.run, self.more) + 1
-                or f["hard"] * f["metres"] > max(HARD * f["metres"], self.more),
-                "hard",
-            ),
-            (f["idle_run"] > max(self.idle, self.more), "idle"),
-            (f["other"] * f["metres"] > max(OTHER * f["metres"], self.more), "other"),
-            (f["marked"] > self.marked, "marked"),
-            (f["doubt"] > self.doubt, "doubt"),
-            (f["ford"] >= WADE, "ford"),
-            (f["jumps"] > JUMPS, "jumps"),
-            (f["free"] > self.free or f["free_run"] > SHORT_CUT + 1, "free"),
-            (f["soft"] < self.soft, "soft"),
+    def over(self, on: Ground, by: float = 0.0) -> list[str]:
+        """The rules that a loop breaks `by` more than so many metres on some kind of ground. That is quick to see."""
+        broken = {
+            "hard": on.hard > max(HARD * on.metres, self.more) + by,
+            "other": on.other > max(OTHER * on.metres, self.more) + by,
+            "marked": on.marked > self.marked * on.metres + by,
+            "doubt": on.doubt > self.doubt * on.metres + by,
+            "free": on.free > self.free * on.metres + by,
+            "soft": on.soft < self.soft * on.metres - by,
+        }
+        return [name for name, wrong in broken.items() if wrong]
+
+    def judge(self, links: loops.Links) -> None:
+        """Let these rules hold for the loops on some links."""
+        links.judge(
+            functools.partial(self.fault, links.net), lambda on: bool(self.over(Ground(*on.tolist()), by=0.001))
+        )
+
+    def fault(self, net, nodes: list[int]) -> str:
+        """What is wrong with a loop, or nothing: the first of these rules that it breaks. Their order decides what gets dearer for it, see
+        `loops.Better.settle`, and what takes longest to find out comes last."""
+        f = Facts(net, loops.from_one_end(nodes))
+        over = self.over(f.on)
+        for name, broken in (
+            ("hard", lambda: "hard" in over or f.hard_run > max(self.run, self.more) + 1),
+            ("idle", lambda: f.idle_run > max(self.idle, self.more)),
+            ("other", lambda: "other" in over),
+            ("marked", lambda: "marked" in over),
+            ("doubt", lambda: "doubt" in over),
+            ("ford", lambda: f.ford >= WADE),
+            ("jumps", lambda: _jumps(f.fords, f.on.metres) > JUMPS),
+            ("free", lambda: "free" in over or f.free_run > SHORT_CUT + 1),
+            ("soft", lambda: "soft" in over),
+            ("fits", lambda: self.fits and not self.fits(f.edges)),
+            ("square", lambda: _square(net.nodes[f.nodes], f.on.metres) > self.square),
+            ("hooks", lambda: f.hooks > self.hooks),
+            ("square", lambda: _square(shapely.get_coordinates(f.line), f.line.length, (10, 15, 20, 25)) > self.square),
+            # Two ways that run side by side are the same path on the ground, and two may cross a few metres before they meet.
+            ("again", lambda: pinched(f.line, self.pinch) or meets_itself(f.line, 10)),
         ):
-            if wrong:
+            if broken():
                 return TOO_MUCH[name]
-        if self.fits and not self.fits(edges):
-            return TOO_MUCH["fits"]
-        if loop and _square(net.nodes[nodes], f["metres"]) > self.square:
-            return TOO_MUCH["square"]
-        line = line_of(net, edges, nodes[0])
-        if loop:
-            if loops.hooks(*loops.evenly(np.array(line.coords))) > self.hooks:
-                return TOO_MUCH["hooks"]
-            if _square(np.array(line.coords), line.length, (10, 15, 20, 25)) > self.square:
-                return TOO_MUCH["square"]
-        # Two ways that run side by side are the same path on the ground, and two may cross a few metres before they meet.
-        return TOO_MUCH["again"] if pinched(line, self.pinch) or meets_itself(line, 10) else ""
+        return ""
 
 
 @dataclass
 class _Head:
     """Where a route can start, and the way there from a stop or the car."""
 
-    node: int
+    way: list[int]  # the nodes of that way, up to the first one of the route
     name: str  # what to call the route by
     place: str  # where the way there begins
-    begin: int
-    edges: list[int]
-    metres: float
+    metres: float = 0.0
     car: tuple[float, float] | None = None
     away: float = 0.0  # metres from the car to the place that was asked for
 
+    @property
+    def node(self) -> int:
+        return self.way[-1]
 
-def _score(park: Park, f: dict, nodes: list[int], edges: list[int], head: _Head) -> float:
+
+def _score(park: Park, nodes: list[int], head: _Head) -> float:
     """How good a route is: twice what `loops.worth` says at the prices of the search, and besides that sights, no straight legs at right
     angles, and a short way there and back. Most loops have 1 to 4."""
-    net, e, metres = park.network, np.array(edges), f["metres"]
-    cost, doors = float(prices(net)[e].sum()), (park.asphalt[nodes] <= DOOR).any()
-    good = loops.worth(cost, metres, f["area"], doors) if f["area"] else -2 * np.log(cost / metres)
-    if f["area"]:
-        nodes = loops.from_one_end(nodes)
-        line = line_of(net, [net.between[pair] for pair in zip(nodes, nodes[1:])], nodes[0])
-        good -= loops.BENT * loops.hooks(*loops.evenly(np.array(line.coords)))
-    besides = _besides(net, nodes, square=bool(f["area"]))
-    return float(2 + 2 * good + besides - 1.5 * head.metres / 1000 - head.away / 1000)
+    net, f, hooks = park.network, Facts(park.network, nodes), Facts(park.network, loops.from_one_end(nodes)).hooks
+    cost, doors = float(prices(net)[f.edges].sum()), (park.asphalt[nodes] <= DOOR).any()
+    good = loops.worth(cost, f.on.metres, f.area, doors) - loops.BENT * hooks
+    return float(2 + 2 * good + _besides(net, nodes) - 1.5 * head.metres / 1000 - head.away / 1000)
 
 
-def _besides(net, nodes: list[int], square: bool = True) -> float:
+def _at_most(links: loops.Links) -> Callable[[list[int]], float]:
+    """For a loop on some links the most that `_besides` can be, by the sights along it alone, which is quick to see."""
+    views = [{k for e in edges for k in links.net.sights[e]} for _, edges in links.chains]
+    return lambda ring: 0.12 * min(len(set().union(*(views[k] for k in steps(links, ring)))), SIGHTS)
+
+
+def _besides(net, nodes: list[int]) -> float:
     """What the score has besides what `loops.worth` says: something for sights, and less for straight legs of a loop at right angles."""
-    ways = [net.between[pair] for pair in zip(nodes, nodes[1:])]
-    shape = _square(net.nodes[loops.from_one_end(nodes)], float(net.length[ways].sum())) if square else 0
+    ways = steps(net, nodes)
+    shape = _square(net.nodes[loops.from_one_end(nodes)], float(net.length[ways].sum()))
     return 0.12 * min(len({k for e in ways for k in net.sights[e]}), SIGHTS) - 2 * max(shape - 0.3, 0)
 
 
@@ -715,12 +736,12 @@ LIKED = Rules(marked=0.4, doubt=0.4, soft=0.4, free=0.25, square=1, hooks=1)
 
 def _pick(net, nodes: np.ndarray, apart, most: int) -> list[int]:
     """The first of the nodes that lie `apart` metres or more from each other; that can be a number for each of them."""
-    out, left = [], np.asarray(nodes)
-    apart = np.broadcast_to(apart, len(left))
+    out, left = [], np.asarray(nodes, dtype=int)
+    (x, y), near = net.nodes[left].T, np.broadcast_to(apart, len(left)) ** 2
     while len(left) and len(out) < most:
         out.append(int(left[0]))
-        far = np.hypot(*(net.nodes[left] - net.nodes[left[0]]).T) > apart
-        left, apart = left[far], apart[far]
+        far = (x - x[0]) ** 2 + (y - y[0]) ** 2 > near
+        left, x, y, near = left[far], x[far], y[far], near[far]
     return out
 
 
@@ -747,16 +768,15 @@ def _heads(park: Park, shut, starts: list[Place], rings: list[np.ndarray], most:
     few = len(starts) < 10
     rings = [ring for ring in rings if len(ring)] if few else [np.unique(np.concatenate(rings))]
     best: dict[tuple[int, int], tuple[float, _Head]] = {}
-    for i in range(0, len(snapped), 40):
-        some = snapped[i : i + 40]
+    for i in range(0, len(snapped), 10):  # so few at a time, because each has a value for every node
+        some = snapped[i : i + 10]
         cost, length, before = g.tree([node for _, node in some], limit=3 * most)
         for k, (place, node) in enumerate(some):
             for b, ring in enumerate(rings):
                 to = int(ring[np.argmin(cost[k, ring])])
                 if length[k, to] <= most and ((b, to) not in best or cost[k, to] < best[b, to][0]):
-                    way = g.ways(g.trail(before[k], node, to))
-                    head = _Head(to, place.name, f"{place.kind} {place.name}", node, way, float(length[k, to]))
-                    best[b, to] = float(cost[k, to]), head
+                    way, metres = trail(before[k], node, to), float(length[k, to])
+                    best[b, to] = float(cost[k, to]), _Head(way, place.name, f"{place.kind} {place.name}", metres)
     picked = {}
     for b in range(len(rings)):  # stops of a pair, or of one village, give the same routes
         order = sorted((to for ring, to in best if ring == b), key=lambda to: best[b, to][0])
@@ -792,7 +812,7 @@ def _by_car(park: Park, shut, rings: list[np.ndarray], place: Place | None, wild
         there = {int(some[np.argmin(cost[some])]) for some in rings}  # the nearest ring may have nothing to offer
         name, at = _village(park, place.x, place.y), tuple(net.nodes[spot])
         return [
-            _Head(to, name, "the car", spot, g.ways(g.trail(before, spot, to)), float(length[to]), at)
+            _Head(trail(before, spot, to), name, "the car", float(length[to]), at)
             for to in sorted(there, key=lambda to: cost[to])
             if length[to] <= CAR_NEAR
         ]
@@ -813,27 +833,7 @@ def _by_car(park: Park, shut, rings: list[np.ndarray], place: Place | None, wild
         spot = int(source[to])
         at = tuple(net.nodes[spot])
         name = place.name if place else _village(park, *at)
-        way = g.ways(g.trail(before, spot, to))
-        out.append(_Head(to, name, "the car", spot, way, float(length[to]), at, float(away[spot])))
-    return out
-
-
-def _straight_on(g: Graph, nodes: list[int]) -> list[int]:
-    """The route without small spurs: where one edge leads straight to a point that it reaches by a detour of up to 200 m.
-    Such a detour comes from a short piece that no second source shows. The edge has to be one that a route may use: the
-    way round a yard is no spur."""
-    net, out, i = g.net, [nodes[0]], 0
-    at = np.r_[0, np.cumsum(net.length[g.ways(nodes)])].tolist()
-    place = {n: k for k, n in enumerate(nodes[:-1])}
-    while i < len(nodes) - 1:
-        step = 1
-        for e in g.leading(nodes[i]):
-            a, b = net.pairs[e]
-            k = place.get(b if a == nodes[i] else a, 0)
-            if i + 1 < k < i + 15 and at[k] - at[i] <= 200 and 1.5 * net.metres[e] < at[k] - at[i]:
-                step = max(step, k - i)
-        i += step
-        out.append(nodes[i])
+        out.append(_Head(trail(before, spot, to), name, "the car", float(length[to]), at, float(away[spot])))
     return out
 
 
@@ -847,43 +847,20 @@ def begun(park: Park, nodes: list[int], spot: tuple[float, float] | None = None)
     return nodes[k:-1] + nodes[: k + 1]
 
 
-class _Field:
-    """The land that a route from one point to another can reach, as a network of its own with its points numbered afresh.
-    It is so small that a trial takes a millisecond.
+class _Field(_Ways):
+    """The land that a loop through a point can reach, as a network of its own with its points numbered afresh. It is so small that a
+    trial takes a millisecond."""
 
-    A route on to another end becomes a loop too: over an extra point, the root, that is linked to both ends.
-    """
-
-    def __init__(self, g: Graph, start: int, home: int, longest: float, shut: set[int]):
+    def __init__(self, g: Graph, start: int, longest: float, shut: set[int]):
         net = g.net
-        far = np.hypot(*(net.nodes - net.nodes[start]).T) + np.hypot(*(net.nodes - net.nodes[home]).T)
-        inside = far <= longest
+        inside = 2 * np.hypot(*(net.nodes - net.nodes[start]).T) <= longest
         inside[list(shut)] = False
-        self.loop = start == home
-        if self.loop:  # it stays in one block
-            here = g.block[g.edges[g.starts[start] : g.starts[start + 1]]]
-            inside = np.isin(g.block, here[here >= 0]) & inside[net.ends].all(1)
-        else:
-            inside = g.use & inside[net.ends].all(1)
-        e = np.flatnonzero(inside)
-        self.net = net
-        self.nodes = np.unique(np.r_[start, home, net.ends[e].ravel()])
+        here = g.block[g.edges[g.starts[start] : g.starts[start + 1]]]  # it stays in one block
+        e = np.flatnonzero(np.isin(g.block, here[here >= 0]) & inside[net.ends].all(1))
+        self.nodes = np.unique(np.r_[start, net.ends[e].ravel()])
         a, b = np.searchsorted(self.nodes, net.ends[e]).T
-        cost, length = g.cost[e], net.length[e]
-        self.begin, self.root = start, int(np.searchsorted(self.nodes, start))
-        if not self.loop:
-            ends = np.searchsorted(self.nodes, [start, home])
-            self.root = len(self.nodes)
-            a, b = np.r_[a, ends], np.r_[b, self.root, self.root]
-            cost, length = np.r_[cost, 0.1, 0.1], np.r_[length, 0, 0]
-        self.size = n = len(self.nodes) + (not self.loop)
-        rows, columns = np.r_[a, b], np.r_[b, a]
-        order = np.lexsort((columns, rows))
-        self.rows, self.columns = rows[order], columns[order]
-        self.cost, self.length = np.r_[cost, cost][order], np.r_[length, length][order]
-        self.starts = np.r_[0, np.cumsum(np.bincount(rows, minlength=n))]
-        self.weights = np.round(self.cost * 10) * PACK + np.round(self.length * 10)
-        self.xy = net.nodes[self.nodes if self.loop else np.r_[self.nodes, start]]
+        super().__init__(a, b, g.cost[e], net.length[e], len(self.nodes))
+        self.root, self.xy, n = int(np.searchsorted(self.nodes, start)), net.nodes[self.nodes], self.size
         self.metres = dict(zip(zip(self.rows.tolist(), self.columns.tolist()), self.length.tolist()))
         self.first_cost, _, self.first = self.tree(self.root)
         # For pairs of ways: each point is split into an entry (its number) and an exit (+ n), linked one way. Every step
@@ -899,17 +876,6 @@ class _Field:
         self.split_columns = goals[order]
         self.split_starts = np.r_[0, np.cumsum(np.bincount(begins, minlength=2 * n))]
         self.entry = dict(zip(zip(r.tolist(), c.tolist()), range(m)))
-
-    def tree(self, sources, shut=()):
-        """As Graph.tree."""
-        weights = self.weights
-        if len(shut):
-            closed = np.zeros(self.size, dtype=bool)
-            closed[shut] = True
-            weights = np.where(closed[self.rows] | closed[self.columns], np.inf, weights)
-        matrix = csr_matrix((weights, self.columns, self.starts), shape=(self.size, self.size))
-        packed, before = dijkstra(matrix, indices=sources, return_predecessors=True)
-        return *Graph._unpack(packed), before
 
     def turns(self, most: int) -> list[int]:
         """Points to turn at: crossings, one in each square of the map, those with the best ways first."""
@@ -929,18 +895,11 @@ class _Field:
                 return nodes[order[one]].tolist()
             side *= 1.15
 
-    def _trail(self, before, a: int, b: int) -> list[int]:
-        out = [b]
-        while b != a:
-            b = int(before[b])
-            out.append(b)
-        return out[::-1]
-
     def two_ways(self, a: int) -> tuple[list[int], list[int]] | None:
         """The cheapest two ways from the root to a that share no other point (Suurballe's algorithm); None if there are
         none. The second is found while the first may be walked backwards: where it is, both change partners."""
         n, m = self.size, len(self.rows)
-        first = self._trail(self.first, self.root, a)
+        first = trail(self.first, self.root, a)
         weights, steps = self.split.copy(), [self.entry[s] for s in zip(first, first[1:])]
         between = np.array(first[1:-1], dtype=int)
         weights[self.place[steps]] = np.inf
@@ -952,7 +911,7 @@ class _Field:
         if not np.isfinite(cost[a]):
             return None
         follow = {u: [v] for u, v in zip(first, first[1:])}
-        second = self._trail(before, self.root + n, a)
+        second = trail(before, self.root + n, a)
         for x, y in zip(second, second[1:]):
             if x < n <= y and x != y - n:  # backwards over a step of the first way: neither uses it
                 follow[y - n].remove(x)
@@ -992,14 +951,14 @@ class _Field:
                 if not len(meet):
                     continue
                 rating = (cost[0, meet] + cost[1, meet]) / total[meet]
-                if self.loop:  # one that encloses land is better than a zigzag: judge by three of its points
-                    (ux, uy), (vx, vy) = self.xy[a] - self.xy[self.root], (self.xy[meet] - self.xy[self.root]).T
-                    rating -= np.minimum(4 * np.pi * np.abs(ux * vy - uy * vx) / 2 / total[meet] ** 2, 0.5)
+                # One that encloses land is better than a zigzag: judge by three of its points.
+                (ux, uy), (vx, vy) = self.xy[a] - self.xy[self.root], (self.xy[meet] - self.xy[self.root]).T
+                rating -= np.minimum(4 * np.pi * np.abs(ux * vy - uy * vx) / 2 / total[meet] ** 2, 0.5)
                 meet = meet[np.argsort(rating, kind="stable")]
                 _, new = np.unique(np.round(total[meet]), return_index=True)  # all points of one way give one route
                 made = 0
                 for x in meet[np.sort(new)[: 4 * MEETINGS]].tolist():
-                    there, back = self._trail(before[0], a, x), self._trail(before[1], self.root, x)
+                    there, back = trail(before[0], a, x), trail(before[1], self.root, x)
                     if len(there) + len(back) - 1 == len({*there, *back}):  # they have only x in common
                         yield self._names(out + there[1:] + back[-2::-1])
                         made += 1
@@ -1014,26 +973,24 @@ class _Field:
         return sum(self.metres[s] for s in zip(way, way[1:]))
 
     def _longer(self, way: list[int], shortest: float, longest: float):
-        """Loops of the wanted length from a shorter one: again and again a part of it is replaced by a way outside it."""
-        n = self.size
+        """Loops of the wanted length from a shorter one: again and again a part of it is replaced by a way outside it. `loops.grow` finds
+        fewer here, because it may leave the start."""
+        n, r, c = self.size, self.rows, self.columns
         for _ in range(20):
-            on = np.array(way[:-1])
-            place = np.full(n, -1)
+            on, place = np.array(way[:-1]), np.full(n, -1)
             place[on] = np.arange(len(on))
             at = np.r_[0, np.cumsum([self.metres[s] for s in zip(way, way[1:])])]
             # Ways outside the loop: from a copy (+ n) of each of its points, and no further from the points themselves.
-            r, c = self.rows, self.columns
             leaves = place[r] >= 0
             along = leaves & (place[c] >= 0) & np.isin(np.abs(place[r] - place[c]), [1, len(on) - 1])
-            begins, keep = np.where(leaves, r + n, r), ~along
-            order = np.argsort(begins[keep], kind="stable")
-            starts = np.r_[0, np.cumsum(np.bincount(begins[keep], minlength=2 * n))]
-            matrix = csr_matrix((self.weights[keep][order], c[keep][order], starts), shape=(2 * n, 2 * n))
             doors = np.unique(place[r[leaves & ~along]])  # places on the loop where another way begins
             if len(doors) < 2:
                 return
-            packed, before = dijkstra(matrix, indices=on[doors] + n, return_predecessors=True)
-            cost, length = Graph._unpack(packed[:, on[doors]])
+            steps = self.weights[~along], (np.where(leaves, r + n, r)[~along], c[~along])
+            packed, before = dijkstra(
+                csr_matrix(steps, shape=(2 * n, 2 * n)), indices=on[doors] + n, return_predecessors=True
+            )
+            cost, length = self._unpack(packed[:, on[doors]])
             new = at[-1] + length - (at[doors][None, :] - at[doors][:, None])
             new[np.tril_indices(len(doors))] = np.inf  # from an earlier to a later place, so that the root stays on it
             fits = np.argwhere((new >= shortest) & (new <= longest))
@@ -1044,22 +1001,21 @@ class _Field:
                 fits = [np.unravel_index(np.argmax(new), new.shape)]
                 if new[fits[0]] < at[-1] + 1:
                     return
-            made = []
-            for i, j in fits:
-                x, y = int(on[doors[i]]), int(on[doors[j]])
-                detour = self._trail(before[i], x + n, y)
-                made.append(way[: doors[i]] + [x] + detour[1:] + way[doors[j] + 1 :])
+            made = [
+                way[: doors[i]]
+                + [int(on[doors[i]])]
+                + trail(before[i], on[doors[i]] + n, int(on[doors[j]]))[1:]
+                + way[doors[j] + 1 :]
+                for i, j in fits
+            ]
             if new[tuple(fits[0])] >= shortest:
                 yield from made
                 return
             way = made[0]
 
     def _names(self, way: list[int]) -> list[int]:
-        """The numbers that the whole network uses. Of a route to another end, without the root and in its direction."""
-        if self.loop:
-            return self.nodes[way].tolist()
-        out = self.nodes[way[1:-1]].tolist()
-        return out if out[0] == self.begin else out[::-1]
+        """The numbers that the whole network uses."""
+        return self.nodes[way].tolist()
 
 
 def _best_sights(park: Park, edges: list[int]) -> list[str]:
@@ -1088,7 +1044,7 @@ def _start_at_car(park: Park, head: _Head, nodes: list[int], place: Place | None
     spot = min(on, key=away)
     k, at = nodes.index(spot), tuple(xy[spot])
     name = place.name if place else _village(park, *at)
-    return _Head(spot, name, "the car", spot, [], 0.0, at, away(spot)), nodes[k:-1] + nodes[: k + 1]
+    return _Head([spot], name, "the car", 0.0, at, away(spot)), nodes[k:-1] + nodes[: k + 1]
 
 
 def _touches(loop: LineString, access: dict | None) -> bool:
@@ -1103,7 +1059,6 @@ def search(
     park: Park,
     day: dt.date | None,
     starts: list[Place],
-    end: Place | None,
     shortest: float,
     longest: float,
     max_marked: float,
@@ -1113,14 +1068,12 @@ def search(
     car: bool = False,
     max_doubt: float = 0.25,
     min_soft: float = 0.5,
-    max_free: float = 0.15,
     wild: bool = True,
     near: Place | None = None,
     avoid_closed: bool = False,
     store: bool = True,
 ) -> tuple[list[Route], str]:
-    """New loops, or routes on to an end, that never cross or repeat their own path; lengths in km. Loops do not cross the
-    major asphalt roads either.
+    """New loops that never cross or repeat their own path, nor the major asphalt roads; lengths in km.
 
     They begin at one of the `starts`; with `car` on an asphalt or gravel road where it can stand, at the one place in
     `starts` or anywhere; with neither, anywhere, or around the place `near`. At least `min_soft` of a route is on paths, earth roads,
@@ -1130,7 +1083,7 @@ def search(
     their way, and a sentence on what was tried.
     """
     closed, free = closed_zones(park, day) if avoid_closed else 0, not car and not starts
-    net, rules = park.network, Rules(max_marked, max_doubt, min_soft, max_free, max_other * 1000)
+    net, rules = park.network, Rules(max_marked, max_doubt, min_soft, more=max_other * 1000)
     shortest, longest = shortest * 1000, longest * 1000
     if many := len(starts) > 40:
         starts = [p for p in starts if not area or area.holds(p.x, p.y)]
@@ -1140,67 +1093,44 @@ def search(
     found: list[_Found] = []
     chosen: list[_Chosen] = []
     tried: list[str] = []
-    if end is None:
-        g = graph(park, closed, "search", area, False, wild)
-        rings = g.rings(shortest)
-        if free:
-            heads = _anywhere(park, rings, near) if rings else []
-        else:  # also where a loop is possible without a road, if that is farther away
-            heads = _starts(park, closed, rings, starts, car, asked, many, wild) if rings else []
-            with contextlib.suppress(NoRoute):
-                if off := graph(park, closed, "forest", area, False, wild).rings(shortest):
-                    there = {h.node for h in heads}
-                    heads += [
-                        h for h in _starts(park, closed, off, starts, car, asked, many, wild) if h.node not in there
-                    ]
-        for closer in (
-            (False, True) if heads else ()
-        ):  # before it offers fewer than were asked for it takes a closer look
-            if closer and free:
-                heads = _anywhere(park, rings, near, closer)
-            some = _Loops(park, g, heads, shortest, longest, 6 * FIRST if closer else FIRST, near, asked, movable)
-            for _ in range(ROUNDS):  # what is too much like the ones chosen is looked for again, off their ways
-                apart = Apart(net, [c.ways for c in chosen], 0.5) if chosen else None
-                more, said = some.look(replace(rules, fits=apart), count, reasons)
-                tried.append(said)
-                found += more
-                last, chosen = chosen, _choose(net, found, count)
-                if [c.found for c in chosen] == [c.found for c in last]:
-                    break
-            if len(chosen) >= count:
+    g = graph(park, closed, "search", area, wild)
+    rings = g.rings(shortest)
+    if free:
+        heads = _anywhere(park, rings, near) if rings else []
+    else:  # also where a loop is possible without a road, if that is farther away
+        heads = _starts(park, closed, rings, starts, car, asked, many, wild) if rings else []
+        with contextlib.suppress(NoRoute):
+            if off := graph(park, closed, "forest", area, wild).rings(shortest):
+                there = {h.node for h in heads}
+                heads += [h for h in _starts(park, closed, off, starts, car, asked, many, wild) if h.node not in there]
+    for closer in (False, True) if heads else ():  # before it offers fewer than were asked for it takes a closer look
+        if closer and free:
+            heads = _anywhere(park, rings, near, closer)
+        some = _Loops(park, g, heads, shortest, longest, 6 * FIRST if closer else FIRST, near, asked, movable)
+        for _ in range(ROUNDS):  # what is too much like the ones chosen is looked for again, off their ways
+            apart = Apart(net, [c.ways for c in chosen], 0.5) if chosen else None
+            more, said = some.look(replace(rules, fits=apart), count, reasons)
+            tried.append(said)
+            found += more
+            last, chosen = chosen, _choose(net, found, count)
+            if [c.found for c in chosen] == [c.found for c in last]:
                 break
-        else:
-            if heads and (more := some.every(rules)):  # and where the land is small, at all loops that there are
-                tried.append(f"every loop there: {len(more)} fit")
-                found += more
-                chosen = _choose(net, found, count)
-        for k, one in enumerate(chosen):
-            chosen[k] = some.polished(one, chosen, rules)
-        chosen.sort(key=lambda c: -c.value)  # one may be better than one before it by now
+        if len(chosen) >= count:
+            break
     else:
-        for kind in ("forest", "mixed") if max_other else ("forest",):  # some other ground adds routes, and hides none
-            try:
-                g = graph(park, closed, kind, area, True, wild)
-            except NoRoute:  # no forest ways there at all
-                if kind == "forest" and max_other:
-                    continue
-                raise
-            size = np.bincount(g.part[net.ends[g.use][:, 0]], net.length[g.use], minlength=len(net.nodes))
-            rings = [some] if len(some := np.flatnonzero(size[g.part] >= shortest)) else []
-            heads = _starts(park, closed, rings, starts, car, asked, many, wild) if rings else []
-            same = np.flatnonzero(np.isin(g.part, g.part[[h.node for h in heads]]))
-            if goal := next(iter(_heads(park, closed, [end], [same], 3000, wild)), None) if heads else None:
-                heads = [h for h in heads if g.part[h.node] == g.part[goal.node] and h.node != goal.node]
-                more, said = _to_an_end(park, g, heads, goal, shortest, longest, rules, reasons)
-                found += more
-                tried.append(said)
-        chosen = _choose(net, found, count)
-    if not tried or not chosen and not reasons and end is None:
-        raise NoRoute(_nothing_there(park, closed, asked or near, end, g, shortest, max_other, car, not free, wild))
+        if heads and (more := some.every(rules)):  # and where the land is small, at all loops that there are
+            tried.append(f"every loop there: {len(more)} fit")
+            found += more
+            chosen = _choose(net, found, count)
+    for k, one in enumerate(chosen):
+        chosen[k] = some.polished(one, chosen, rules)
+    chosen.sort(key=lambda c: -c.value)  # one may be better than one before it by now
+    if not tried or not chosen and not reasons:
+        raise NoRoute(_nothing_there(park, closed, asked or near, g, shortest, max_other, car, not free, wild))
     tried = "; then ".join(tried)
     if reasons:
         tried += "; dropped: " + ", ".join(f"{v} {k}" for k, v in reasons.most_common())
-    out = [_route(park, c.head, c.nodes, c.score, c.goal, end) for _, c, *_ in chosen]
+    out = [_route(park, c.head, c.nodes, c.score) for _, c, *_ in chosen]
     out = [save(route) for route in out] if store else out
     if car and asked and asked.kind in EXACT and heads and heads[0].metres > 100:
         others = _by_car(park, closed, rings, replace(asked, kind="name"), wild)
@@ -1223,7 +1153,7 @@ def _choose(net, found: list[_Found], count: int) -> list[_Chosen]:
     for one in sorted(found, key=lambda v: -v.score):
         if len(out) >= count and one.score <= sorted((c.value for c in out), reverse=True)[count - 1]:
             break  # nor can any after it be among the best
-        edges = [net.between[pair] for pair in zip(one.nodes, one.nodes[1:])]
+        edges = steps(net, one.nodes)
         mine, metres = set(edges), lambda ways: float(net.length[list(ways)].sum())  # noqa: E731
         if any(metres(mine & c.ways) > 0.5 * min(metres(mine), metres(c.ways)) for c in out):
             continue
@@ -1259,7 +1189,7 @@ def _anywhere(park: Park, rings: list[np.ndarray], near: Place | None, closer: b
         away = np.hypot(*(net.nodes[on] - (near.x, near.y)).T)
         order = np.argsort(away, kind="stable")[: int((away <= NEAR).sum())]
         some = _pick(net, on[order], 250 if closer else np.maximum(250, 0.6 * away[order]), 75 if closer else 25)
-    return [_Head(k, name, "", k, [], 0.0) for k in some]
+    return [_Head([k], name, "") for k in some]
 
 
 def _route(
@@ -1267,45 +1197,36 @@ def _route(
     head: _Head,
     nodes: list[int],
     score: float,
-    goal: _Head | None = None,
-    end: Place | None = None,
     spot: tuple[float, float] | None = None,
 ) -> Route:
     """What the search found, as a route: with a name, and the way there from a stop or the car."""
     net = park.network
     if not head.place:  # from anywhere
         nodes = begun(park, nodes, spot)
-        head = replace(head, node=nodes[0], name=head.name or _village(park, *net.nodes[nodes[0]]))
-    edges = [net.between[pair] for pair in zip(nodes, nodes[1:])]
-    to = head.name if end is None else end.name
-    sights = [s for s in _best_sights(park, edges) if s not in (head.name, to)]
-    name = f"{head.name} loop" if end is None else f"{head.name} to {to}"
+        head = replace(head, way=nodes[:1], name=head.name or _village(park, *net.nodes[nodes[0]]))
+    sights = [s for s in _best_sights(park, steps(net, nodes)) if s != head.name]
     return Route(
         "",
-        name + (" by " + " and ".join(sights) if sights else ""),
-        [head.name, *sights, to],
-        line_of(net, edges, head.node),
-        _way_there(net, head.edges, head.begin, head.place),
-        _way_there(net, goal.edges, goal.begin, goal.place, back=True) if goal else None,
+        f"{head.name} loop" + (" by " + " and ".join(sights) if sights else ""),
+        [head.name, *sights, head.name],
+        line_of(net, nodes),
+        _way_there(net, head.way, head.place),
         head.car,
         score=score,
     )
 
 
-def last_look(
-    park: Park, g: Graph, links: loops.Links, nodes: list[int], rules: Rules, shortest: float, longest: float
-) -> list[int]:
-    """A loop as good as it gets by its score and some rules, between two lengths."""
-    fault = lambda nodes: rules.fault(park.network, nodes, g.ways(nodes))  # noqa: E731
-    more = lambda nodes: _besides(park.network, nodes) / 2  # noqa: E731
-    return links.nodes(loops.polish(links, links.ring(nodes), shortest, longest, more, 0.06 * SIGHTS, fault))
+def last_look(park: Park, links: loops.Links, shortest: float, longest: float) -> Callable[[list[int]], list[int]]:
+    """What makes a loop, given by its links, as good as it gets by its score and the rules that hold for the links, between two lengths."""
+    better, most = loops.Better(links, shortest, longest), _at_most(links)
+    more, half = lambda nodes: _besides(park.network, nodes) / 2, lambda ring: most(ring) / 2
+    return lambda ring: better.polish(ring, more, half, 0.06 * SIGHTS)
 
 
-def as_route(park: Park, g: Graph, nodes: list[int], spot: tuple[float, float] | None = None) -> Route:
+def as_route(park: Park, nodes: list[int], spot: tuple[float, float] | None = None) -> Route:
     """A loop as a route, begun where people get to it, or near a spot, with its score."""
-    net, edges, head = park.network, g.ways(nodes), _Head(-1, "", "", -1, [], 0.0)
-    f = _figures(net, edges, nodes)
-    return replace(_route(park, head, nodes, _score(park, f, nodes, edges, head), spot=spot), nodes=tuple(nodes))
+    head = _Head(nodes[:1], "", "")
+    return replace(_route(park, head, nodes, _score(park, nodes, head), spot=spot), nodes=tuple(nodes))
 
 
 class Apart:
@@ -1327,48 +1248,16 @@ class _Found(NamedTuple):
     score: float
     head: _Head  # where it begins
     nodes: list[int]
-    goal: _Head | None = None  # where it leads to, if it is no loop
     start: int = 0  # the number of the point through which it was found
-
-
-def _to_an_end(
-    park: Park,
-    g: Graph,
-    heads: list[_Head],
-    goal: _Head,
-    shortest: float,
-    longest: float,
-    rules: Rules,
-    reasons: Counter,
-) -> tuple[list[_Found], str]:
-    """Routes from the starts to an end that keep the rules."""
-    net, kept, done = park.network, [], set()
-    for head in heads:
-        shut = {n for h in (head, goal) for e in h.edges for n in net.pairs[e]} - {head.node, goal.node}
-        field = _Field(g, head.node, goal.node, longest, shut)
-        for nodes in field.routes(max(12, TURNS // len(heads)), shortest, longest):
-            nodes = _straight_on(g, nodes)
-            edges = g.ways(nodes)
-            if frozenset(edges) in done or net.length[edges].sum() < shortest:  # it may be shorter without spurs
-                continue
-            done.add(frozenset(edges))
-            f = _figures(net, edges, nodes)
-            if fault := rules.fault(net, nodes, edges, f):
-                reasons[fault] += 1
-            else:
-                kept.append(_Found(_score(park, f, nodes, edges, head), head, nodes, goal))
-    return kept, f"{len(done)} routes of that length tried from {len(heads)} starts, {len(kept)} fit"
 
 
 def through(
     g: Graph, links: loops.Links, node: int, shortest: float, longest: float, turns: int, shut: Collection[int] = ()
 ) -> list[list[int]]:
     """Loops through a point in all directions, by so many turning points, whatever they are like: each once, by its links."""
-    found: dict[frozenset, list[int]] = {}
-    for nodes in _Field(g, node, node, longest, set(shut)).routes(turns, shortest, longest):
-        if ring := links.ring(nodes):
-            found.setdefault(loops.same(ring), ring)
-    return list(found.values())
+    found = _Field(g, node, longest, set(shut)).routes(turns, shortest, longest)
+    rings = [ring for nodes in found if (ring := links.ring(nodes))]
+    return list({links.same(ring): ring for ring in rings[::-1]}.values())[::-1]
 
 
 class _Loops:
@@ -1393,15 +1282,15 @@ class _Loops:
         many = max(1, round(np.log(longest / shortest) / np.log(1.35)))
         limits = [shortest * (longest / shortest) ** (k / many) for k in range(many + 1)]
         self.spans, self.limits = list(zip(limits, limits[1:])), (shortest, longest)
-        self.shut = [{n for e in head.edges for n in park.network.pairs[e]} - {head.node} for head in heads]
+        self.shut = [set(head.way[:-1]) for head in heads]
         turns = max(15, turns // len(heads))
         some = [through(g, links, h.node, shortest, longest, turns, shut) for h, shut in zip(heads, self.shut)]
         self.some = loops.Some(links, [ring for rings in some for ring in rings])
         self.head = [k for k, rings in enumerate(some) for _ in rings]
+        self.most = _at_most(links)
         self.fine: np.ndarray | None = None  # which of them keep the rules as they are, once that is asked
-        self.failed = np.zeros(
-            len(heads)
-        )  # how many loops through each point did not get by the rules, as long as none did
+        # How many loops through each point did not get by the rules, as long as none did.
+        self.failed = np.zeros(len(heads))
 
     def look(self, rules: Rules, count: int, reasons: Counter) -> tuple[list[_Found], str]:
         """Loops that keep the rules, and that no other way for a piece of them makes better: up to three times as many as are asked for."""
@@ -1409,47 +1298,47 @@ class _Loops:
         if rules.fits:
             self.links.blame(TOO_MUCH["fits"], rules.fits.taken)
             prices = {TOO_MUCH["fits"]: loops.DEARER}
+        rules.judge(self.links)
         lost = np.array([self.away([h.node]) if self.near else (1.5 * h.metres + h.away) / 1000 for h in self.heads])
         value, made, hopeless = 2 * self.some.worth(prices) - lost[self.head], 0, max(HOPELESS, 24 // len(self.heads))
         kept: dict[frozenset, _Found] = {}
         for k in self.some.best(value, SEEDS):
             if self.failed[self.head[k]] < hopeless and len(kept) < 3 * count:
                 made += 1
-                self._settle(k, rules, reasons, kept)
+                self._settle(k, reasons, kept)
         if len(kept) < count:  # few get by the rules here: then those too that keep them as they are
             for k in self.some.best(np.where(self._fine(rules), value, -np.inf), 3 * count):
                 made += 1
-                self._settle(k, rules, reasons, kept)
+                self._settle(k, reasons, kept)
         return list(kept.values()), f"{len(self.head)} loops of that length, {made} made better, {len(kept)} fit"
 
-    def _settle(self, number: int, rules: Rules, reasons: Counter, kept: dict[frozenset, _Found]) -> None:
+    def _settle(self, number: int, reasons: Counter, kept: dict[frozenset, _Found]) -> None:
         """Make one of the loops as good as it gets by the rules, and keep it if there is such a loop, and it is not there yet. If it was
         better as it came, by the score, it stays so."""
         k, what, began = self.head[number], [], self.some.rings[number]
-        fault = lambda nodes: rules.fault(self.park.network, nodes, self.g.ways(nodes))  # noqa: E731
-        ring = self._best(began, fault, k, what)
+        ring = self._best(began, k, what)
         self.failed[k] += -np.inf if ring else 1
         if not ring:
             reasons.update(what[-1:])
             return
-        some = {loops.same(v): self.finished(self.links.nodes(v), k) for v in ([ring] if what else [ring, began])}
+        some = {self.links.same(v): self.finished(self.links.nodes(v), k) for v in ([ring] if what else [ring, began])}
         if fine := {way: one for way, one in some.items() if one}:
             way = max(fine, key=lambda way: fine[way].score)
             kept.setdefault(way, fine[way])
         else:
             reasons[TOO_MUCH["again"]] += 1
 
-    def _best(self, ring: list[int], fault, k: int, why: list[str]) -> list[int] | None:
+    def _best(self, ring: list[int], k: int, why: list[str]) -> list[int] | None:
         """What becomes of a loop through one of the points by the rules, about as long as it is."""
         metres = self.links.metres(ring)
         low, high = next(span for span in self.spans if metres <= span[1] + 1)
-        return loops.settle(self.links, ring, low, high, fault, [self.heads[k].node], self.shut[k], why)
+        return loops.Better(self.links, low, high, [self.heads[k].node], self.shut[k]).settle(ring, why)
 
     def _fine(self, rules: Rules) -> np.ndarray:
         """Which of the loops keep the rules as they are, whatever they share with others."""
         if self.fine is None:
             plain, ways = replace(rules, fits=None), [self.links.nodes(ring) for ring in self.some.rings]
-            self.fine = np.array([not plain.fault(self.park.network, v, self.g.ways(v)) for v in ways], dtype=bool)
+            self.fine = np.array([not plain.fault(self.park.network, v) for v in ways], dtype=bool)
         return self.fine
 
     def polished(self, one: _Chosen, others: list[_Chosen], rules: Rules) -> _Chosen:
@@ -1457,19 +1346,20 @@ class _Loops:
         and beside the others. A point that was only there to begin with may go."""
         k, ring = one.found.start, self.links.ring(one.found.nodes)
         beside = replace(rules, fits=Apart(self.park.network, [c.ways for c in others if c is not one], 0.5))
-        fault = lambda nodes: beside.fault(self.park.network, nodes, self.g.ways(nodes))  # noqa: E731
         if not ring:
             return one
+        beside.judge(self.links)
         way = 0 if self.movable is not None else 1.5 * self.heads[k].metres / 1000
         off = lambda nodes: way + (self.away(nodes) if self.near else 0)  # noqa: E731
         more = lambda nodes: (_besides(self.park.network, nodes) - off(nodes)) / 2  # noqa: E731
         keep = [self.heads[k].node] if self.heads[k].place else []
-        ring = loops.polish(self.links, ring, *self.limits, more, 0.06 * SIGHTS, fault, keep, self.shut[k])
+        most = lambda ring: self.most(ring) / 2  # noqa: E731
+        ring = loops.Better(self.links, *self.limits, keep, self.shut[k]).polish(ring, more, most, 0.06 * SIGHTS)
         better = self.finished(self.links.nodes(ring), k)
         if better is None or better.score <= one.found.score:  # it may run along the way to its start now
             return one
         more = better.score - one.found.score
-        return one._replace(value=one.value + more, found=better, ways=set(self.g.ways(better.nodes)))
+        return one._replace(value=one.value + more, found=better, ways=set(steps(self.park.network, better.nodes)))
 
     def away(self, nodes: list[int]) -> float:
         """What a loop loses because it stays away from the place that it is to be near."""
@@ -1481,7 +1371,7 @@ class _Loops:
         for ring in loops.every(self.links, *self.limits):
             nodes = self.links.nodes(ring)
             for k in [k for node, k in fixed.items() if node in nodes] if fixed else [0]:
-                if not rules.fault(self.park.network, nodes, self.g.ways(nodes)) and (one := self.finished(nodes, k)):
+                if not rules.fault(self.park.network, nodes) and (one := self.finished(nodes, k)):
                     out.append(one)
         return out
 
@@ -1495,36 +1385,27 @@ class _Loops:
             head, nodes = _start_at_car(self.park, head, nodes, self.asked, self.movable)
         elif self.near is not None:
             head = replace(head, away=1000 * self.away(nodes))
-        edges = self.g.ways(nodes)
-        if _touches(line_of(net, edges, nodes[0]), _way_there(net, head.edges, head.begin, head.place)):
+        if _touches(line_of(net, nodes), _way_there(net, head.way, head.place)):
             return None
-        f = _figures(net, edges, nodes)
-        return _Found(_score(self.park, f, nodes, edges, head), head, nodes, start=k)
+        return _Found(_score(self.park, nodes, head), head, nodes, start=k)
 
 
-def _way_there(net, edges: list[int], begin: int, place: str, back: bool = False) -> dict | None:
-    """The way between a stop or the car and the route, in the direction it is walked. The edges lead to the route."""
-    if not edges:
+def _way_there(net, nodes: list[int], place: str) -> dict | None:
+    """The way from a stop or the car to the route."""
+    if len(nodes) < 2:
         return None
-    points = [(round(x, 1), round(y, 1)) for x, y in line_of(net, edges, begin).coords]
+    points, edges = [(round(x, 1), round(y, 1)) for x, y in line_of(net, nodes).coords], steps(net, nodes)
     return {
         "place": place,
         "metres": round(sum(net.metres[e] for e in edges)),
         "off_forest_ways": round(sum(net.metres[e] for e in edges if not net.good[e])),
-        "points": points[::-1] if back else points,
+        "points": points,
     }
 
 
-def _nothing_there(
-    park, shut, here: Place | None, end, g: Graph, shortest: float, max_other: float, car, stop, wild
-) -> str:
+def _nothing_there(park, shut, here: Place | None, g: Graph, shortest: float, max_other: float, car, stop, wild) -> str:
     """Why no route can start here (None: anywhere), and the nearest places where one can."""
     ground = "" if max_other else " on forest roads, paths and rides alone"
-    if end is not None:
-        return (
-            f"No route{ground} leads from {here.name if here else 'a stop'} to {end.name}. plot_route finds the way with "
-            "the least other ground, and max_other_km allows some."
-        )
     if not car and not stop:
         return (
             f"No loop of this length{ground} {f'near {here.name}' if here else 'there'}. Try another length or place."
@@ -1564,12 +1445,9 @@ def plain(words: str) -> str:
 def save(route: Route) -> Route:
     """Keep a route in the data folder. The same way from the same stop or car gets the same id, in every agent and after a
     restart."""
-    points = [
-        (round(x, 2), round(y, 2)) for x, y in route.line.coords
-    ]  # to 10 cm two ways that part could cross each other
-    around = [
-        v for v in (route.car, route.access, route.leave) if v
-    ]  # the same loop from another stop is another route
+    # To 10 cm two ways that part could cross each other.
+    points = [(round(x, 2), round(y, 2)) for x, y in route.line.coords]
+    around = [v for v in (route.car, route.access) if v]  # the same loop from another stop is another route
     rough = [(round(x, 1), round(y, 1)) for x, y in points]
     mark = hashlib.sha1(json.dumps([rough, around] if around else rough).encode()).hexdigest()[:5]
     words = route.name if coords.parse(route.via[0]) else route.via[0]
@@ -1584,7 +1462,6 @@ def save(route: Route) -> Route:
                 "via": route.via,
                 "made": dt.date.today().isoformat(),
                 "access": route.access,
-                "leave": route.leave,
                 "car": route.car,
                 "points": points,
             },
@@ -1600,4 +1477,10 @@ def read(route_id: str) -> Route:
         raise NoRoute(f"There is no route {route_id!r}. Use an id that search_routes or plot_route gave.")
     d = json.loads(file.read_text())
     car = tuple(d["car"]) if d.get("car") else None
-    return Route(d["id"], d["name"], d["via"], LineString(d["points"]), d["access"], d["leave"], car)
+    return with_exit(Route(d["id"], d["name"], d["via"], LineString(d["points"]), d["access"], car), d.get("leave"))
+
+
+def with_exit(route: Route, leave: dict | None) -> Route:
+    """Until 2026-12-25 a route could lead from one place to another, with a way on to a stop there. That is a part of the route now, so
+    that the check tells what lies on it."""
+    return replace(route, line=LineString([*route.line.coords, *leave["points"]])) if leave else route
