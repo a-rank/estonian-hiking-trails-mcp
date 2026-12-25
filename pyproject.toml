@@ -1,7 +1,7 @@
 [project]
 name = "estonian-hiking-trails-mcp"
 version = "0.1.0"
-description = "MCP server that plots new hiking routes in Lahemaa from the open data of Maa- ja Ruumiamet"
+description = "MCP server with which AI agents plan new hiking routes in Estonia from open map data"
 requires-python = ">=3.12"
 dependencies = [
     "mcp>=2.4.0,<3",
