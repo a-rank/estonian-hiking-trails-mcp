@@ -120,24 +120,12 @@ class _Sheet:
                 0 <= left
                 and spot[2] <= self.image.width
                 and 0 <= top
-                and spot[3] <= self.image.height - 46
+                and spot[3] <= self.image.height
                 and not any(spot[0] < t[2] and t[0] < spot[2] and spot[1] < t[3] and t[1] < spot[3] for t in self.taken)
             ):
                 self.taken.append(spot)
                 self.draw.text((left, top), words, (0, 40, 120), _font(size), stroke_width=3, stroke_fill=WHITE)
                 return
-
-    def foot(self, *lines: str) -> None:
-        for i, words in enumerate(reversed(lines)):
-            self.draw.text(
-                (10, self.image.height - 8 - 20 * i),
-                words,
-                BLACK,
-                _font(14),
-                anchor="ls",
-                stroke_width=3,
-                stroke_fill=WHITE,
-            )
 
 
 @functools.cache
@@ -146,6 +134,26 @@ def _font(size: int):
         with contextlib.suppress(OSError):
             return ImageFont.truetype(name, size)
     return ImageFont.load_default(size)  # has no Estonian letters
+
+
+def _with_foot(picture: Image.Image, *texts: str) -> Image.Image:
+    """The picture with a strip below that says what its colours mean and where the map is from, in as many lines as that takes. On the map
+    itself it would cover the south end of a long route."""
+    fits, lines = lambda words: _font(14).getlength(words) <= picture.width - 20, []  # noqa: E731
+    for text in texts:
+        items, line = re.split(r"(?<=[,.]) ", text), ""
+        # A line ends with a whole item, or in a narrow picture with a whole word.
+        for item in items if all(map(fits, items)) else text.split():
+            if line and not fits(f"{line} {item}"):
+                lines.append(line)
+                line = ""
+            line = f"{line} {item}".strip()
+        lines.append(line)
+    out = Image.new("RGB", (picture.width, picture.height + 20 * len(lines) + 10), WHITE)
+    out.paste(picture)
+    for k, line in enumerate(lines, 1):
+        ImageDraw.Draw(out).text((10, picture.height + 20 * k), line, BLACK, _font(14), anchor="ls")
+    return out
 
 
 def _credit(background: str) -> str:
@@ -214,13 +222,13 @@ def draw_route(park: Park, route: Route, background: str, day: dt.date | None) -
         if p.kind in ("sight", "camp site", "bus stop") and Point(p.x, p.y).distance(route.line) <= 80
     ]
     _labels(sheet, sorted(near, key=lambda p: (p.kind == "bus stop", p.what == "ancient stone graves")))
-    sheet.foot(
+    return _with_foot(
+        sheet.image,
         f"{route.name}, {route.line.length / 1000:.1f} km. "
         + ", ".join(f"{words} {ways.count(way) / len(ways):.0%}" for way, (_, words) in GROUND.items() if way in ways)
         + (". P: the car" if route.car else ""),
         f"Red: closed zone. Orange: marked trail. From maps, not tried out. {_credit(background)}",
     )
-    return sheet.image
 
 
 def draw_spots(park: Park, route: Route, background: str, km: list[float], day: dt.date | None) -> Image.Image:
@@ -256,10 +264,7 @@ def draw_spots(park: Park, route: Route, background: str, km: list[float], day: 
     out = Image.new("RGB", (columns * size, math.ceil(len(tiles) / columns) * size), WHITE)
     for i, tile in enumerate(tiles):
         out.paste(tile, (i % columns * size, i // columns * size))
-    ImageDraw.Draw(out).text(
-        (10, out.height - 8), _credit(background), BLACK, _font(16), anchor="ls", stroke_width=3, stroke_fill=WHITE
-    )
-    return out
+    return _with_foot(out, _credit(background))
 
 
 def draw_place(park: Park, place: Place, background: str, width_km: float, day: dt.date | None) -> Image.Image:
@@ -296,11 +301,11 @@ def draw_place(park: Park, place: Place, background: str, width_km: float, day: 
     wanted = {"bus stop": 0, "car park": 1, "camp site": 2, "sight": 3}
     inside = [p for p in park.places if p.kind in wanted and box(*sheet.area).contains(Point(p.x, p.y))]
     _labels(sheet, sorted(inside, key=lambda p: (wanted[p.kind], p.what == "ancient stone graves"))[:60])
-    sheet.foot(
+    return _with_foot(
+        sheet.image,
         f"{width_km:g} km across, grid in latitude and longitude. Red: closed zone. Orange: marked trail. "
-        + _credit(background)
+        + _credit(background),
     )
-    return sheet.image
 
 
 def _spots(line: LineString, facts: dict, day: str, where: str) -> list[tuple[str, str, str]]:

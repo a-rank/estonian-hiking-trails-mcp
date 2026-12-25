@@ -337,7 +337,8 @@ def test_a_map_of_a_route_shows_what_it_says(walk, white):
     assert red(may(150, 40)) and not red(october(150, 40)), "Suursoo is closed in spring"
     assert red(may(550, 40)) and red(october(550, 40)) and not red(may(450, 40)), "Esku is closed all year"
     assert red(may(310, 200)) and may(350, 200) == [255, 255, 255], "one may be in the hole of a zone"
-    foot = next(words for _, words in white if words.startswith("A walk, 2.0 km"))
+    foot = " ".join(words for at, words in white if at[1] > 600 * scale)  # below the map
+    assert foot.startswith("A walk, 2.0 km")
     for words in (
         "Magenta: path 33%",
         "brown: earth road 20%",
@@ -349,6 +350,32 @@ def test_a_map_of_a_route_shows_what_it_says(walk, white):
     kilometres = {w: at for at, w in white if w in ("1", "2")}
     assert kilometres["1"] == pytest.approx((1300 * scale, 300 * scale), abs=1)
     assert any("Maa- ja Ruumiamet" in w and "not tried out" in w for _, w in white)
+
+
+@pytest.mark.parametrize("width", [1500, 1080, 500, 120])
+def test_what_stands_below_a_picture_fits(walk, white, width):
+    """All of it, in as many lines as it takes, and none of it on the map. A loop on many kinds of ground, or a single close-up of the tree
+    heights, once lost the end of its line: other colours and the source of the map."""
+    route, credit = (
+        "A loop by the sea, 12.0 km. " + ", ".join(f"{words} 9%" for _, words in output.GROUND.values()),
+        output._credit("trees"),
+    )
+    drawn = Image.new("RGB", (width, 60), "red")
+    whole = output._with_foot(drawn, route, credit)
+    long, lines = output._font(14).getlength, [words for _, words in white]
+    assert " ".join(lines) == f"{route} {credit}" and max(map(long, lines)) <= width - 10
+    assert [at for at, _ in white] == [
+        (10, 60 + 20 * k) for k in range(1, len(lines) + 1)
+    ] and whole.height == 70 + 20 * len(lines)
+    assert whole.crop((0, 0, width, 60)).tobytes() == drawn.tobytes(), "the map is as it was"
+    if width >= 500:  # no item is torn in two
+        assert all(words.endswith((",", ".")) for words in lines if words != lines[-1] and not route.endswith(words))
+    white.clear()
+    park, there = walk
+    assert output.draw_spots(park, there, "trees", [0.5], None).height > 500 + 40, (
+        "two lines or more below a single close-up"
+    )
+    assert " ".join(words for at, words in white if at[1] > 500) == credit
 
 
 def test_a_saved_walk_to_another_stop(walk, monkeypatch, tmp_path):
