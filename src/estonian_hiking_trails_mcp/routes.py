@@ -79,7 +79,7 @@ class Route:
     car: tuple[float, float] | None = None  # where the car stands, EPSG:3301
     remark: str = ""  # what the check should tell about where the line comes from
     score: float = 0.0  # how good the search finds it; not saved
-    was: str = ""  # the id of the loop that this one was before it was mended; not saved
+    was: str = ""  # the id of the route that this one was made from, if there is one; not saved
     nodes: tuple[int, ...] = ()  # of a loop that was just found: its points on the network
 
     @property
@@ -728,10 +728,6 @@ def _besides(net, nodes: list[int]) -> float:
     ways = steps(net, nodes)
     shape = _square(net.nodes[loops.from_one_end(nodes)], float(net.length[ways].sum()))
     return 0.12 * min(len({k for e in ways for k in net.sights[e]}), SIGHTS) - 2 * max(shape - 0.3, 0)
-
-
-# What a loop keeps that the owner has called good: they have seen its shape, and what it runs on.
-LIKED = Rules(marked=0.4, doubt=0.4, soft=0.4, free=0.25, square=1, hooks=1)
 
 
 def _pick(net, nodes: np.ndarray, apart, most: int) -> list[int]:

@@ -1132,10 +1132,10 @@ def _network(
         ways.append(line), kinds.append("no path")
         cuts.setdefault(i, []).append(at)
 
-    # Links without a path that loops of the owner's reviews use stay, else those loops could not be found again.
+    # Links without a path that somebody has kept in the data folder stay, else a loop that uses them could not be found again.
     kept = [
         json.dumps(v["geometry"])
-        for file in sorted((DATA / "review").glob("*/links.geojson"))
+        for file in sorted((DATA / "links").glob("*.geojson"))
         for v in json.loads(file.read_bytes())["features"]
     ]
     if kept:

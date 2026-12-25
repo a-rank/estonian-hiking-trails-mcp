@@ -1,5 +1,5 @@
-"""What holds for every test: it asks nobody outside this computer; it has a data folder of its own, of links to the downloaded map and
-copies of what the owner said, so that nothing of theirs can change; and what it learns about the park comes from the code of today."""
+"""What holds for every test: it asks nobody outside this computer; it has a data folder of its own, of links to the downloaded map, so that
+nothing of the owner's can change; and what it learns about the park comes from the code of today."""
 
 import contextlib
 import fcntl
@@ -16,7 +16,7 @@ import pytest
 from estonian_hiking_trails_mcp import park as parks
 from estonian_hiking_trails_mcp import routes, server
 
-OWN = parks.DATA  # the folder with the downloaded map, the owner's tracks and what they said of the loops
+OWN = parks.DATA  # the folder with the downloaded map and the owner's tracks
 NETWORK = ("park", "land", "witness", "tracks", "coords", "services")  # the files that the network of ways is made by
 _now = {"live": False, "asked": []}
 
@@ -80,7 +80,7 @@ def pytest_collection_modifyitems(config, items):
     if not _may_connect():
         shut = pytest.mark.skip(reason="no program may talk to another one here, as in the sandbox of an agent")
         for item in items:
-            if "connects" in item.keywords or {"ask", "page"} & set(item.fixturenames):  # the server of the page
+            if "connects" in item.keywords:
                 item.add_marker(shut)
     if config.getoption("quick"):
         slow = [item for item in items if "slow" in item.keywords]
@@ -101,7 +101,7 @@ def _todays_park(folder: Path) -> parks.Park:
     code that makes the network would else show weeks later, when the map is renewed. Building takes half a minute or more, so
     the park is kept in `folder` until the code or a layer changes."""
     code = [Path(parks.__file__).with_name(f"{name}.py") for name in NETWORK]
-    data = [f for some in ("layers/*", "trees/*", "tracks.geojson", "review/*/links.geojson") for f in OWN.glob(some)]
+    data = [f for some in ("layers/*", "trees/*", "tracks.geojson", "links/*") for f in OWN.glob(some)]
     seen = [f.read_bytes() for f in (*code, parks.OWNER) if f.exists()]
     facts = [
         (f.name, f.stat()) for f in sorted(data)
@@ -121,14 +121,18 @@ def _todays_park(folder: Path) -> parks.Park:
 def _links(there: Path) -> None:
     """A data folder like the owner's. What is large is a link there: the program never writes into a file that is there, but puts a new
     one in its place, and that is then in place of the link."""
-    for name in ("layers", "trees", "routes"):
+    for name in ("layers", "trees", "links", "routes"):
         (there / name).mkdir()
-    for file in (*OWN.glob("layers/*"), *OWN.glob("trees/*"), OWN / "park.pickle", OWN / "tracks.geojson"):
+    some = (
+        *OWN.glob("layers/*"),
+        *OWN.glob("trees/*"),
+        *OWN.glob("links/*"),
+        OWN / "park.pickle",
+        OWN / "tracks.geojson",
+    )
+    for file in some:
         if file.exists():
             (there / file.relative_to(OWN)).symlink_to(file.resolve())
-    for name in ("review", "verdicts"):  # the log of the remarks does grow in its place
-        if (OWN / name).exists():
-            shutil.copytree(OWN / name, there / name)
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -152,12 +156,12 @@ def _own_world(request, tmp_path_factory):
         for name, value in DEAD_END.items():  # for programs that a test starts
             m.setenv(name, value)
         yield
-    shutil.rmtree(there, ignore_errors=True)  # no copies of the owner's words are left lying about
+    shutil.rmtree(there, ignore_errors=True)
 
 
 def _theirs() -> dict[Path, tuple[int, int]]:
-    """The words and walks of the owner: when each file was written, and its size."""
-    files = [OWN / "tracks.geojson", *OWN.glob("review/*/*"), *OWN.glob("verdicts/*")]
+    """The walks of the owner and the links that they keep: when each file was written, and its size."""
+    files = [OWN / "tracks.geojson", *OWN.glob("links/*")]
     return {f: (s.st_mtime_ns, s.st_size) for f in files if f.exists() for s in [f.stat()]}
 
 
@@ -167,12 +171,7 @@ def _nothing_of_the_owner_changes(request, monkeypatch, _own_world):
     if _now["live"]:
         for name in DEAD_END:
             monkeypatch.delenv(name)
-    before, logs = _theirs(), {f: f.read_bytes() for f in OWN.glob("review/*/remarks.log")}
+    before = _theirs()
     yield
     assert not _now["asked"], f"this test asked {_now['asked']}: it needs a stand-in, or the mark `live`"
-    after = _theirs()
-    at_the_page = [f.parent for f, was in logs.items() if after.get(f, (0, 0))[1] > len(was)]  # the owner, meanwhile
-    changed = [f for f, was in before.items() if after.get(f) != was]
-    changed = [f for f in changed if not (f.name.startswith("remarks.") and f.parent in at_the_page)]
-    assert not changed, f"this test changed {changed}"
-    assert all(f.read_bytes().startswith(was) for f, was in logs.items()), "words of the owner are gone"
+    assert _theirs() == before, "this test changed a file of the owner"

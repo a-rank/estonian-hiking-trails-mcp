@@ -220,9 +220,9 @@ def _write(folder, layers):
     ]
     (folder / "tracks.geojson").write_text(json.dumps({"features": walks}))
     links = [LineString([(1000, y), (1000 + long, y)]) for y, long in ((1550, 100), (1210, 60))]  # one through a yard
-    (folder / "review" / "there").mkdir(parents=True, exist_ok=True)
+    (folder / "links").mkdir(exist_ok=True)
     kept = {"features": [{"geometry": moved(line)} for line in links]}
-    (folder / "review" / "there" / "links.geojson").write_text(json.dumps(kept))
+    (folder / "links" / "kept.geojson").write_text(json.dumps(kept))
     (folder / "owner.json").write_text(json.dumps({"earth": [{"line": lat_lon([(270, 1500), (510, 1500)])}]}))
 
 
@@ -334,7 +334,7 @@ def test_yards_and_fields(made):
     net, yards = made.net, shapely.union_all([yard for yard, _ in _land()["yards"]])
     gap = shapely.distance(net.lines, shapely.transform(yards, lambda c: c + (X, Y)))
     wild = np.isin(KINDS[net.way], [w for w in park.WILD if w not in ("beach", "shore")])
-    assert gap[wild].min() > 74, "nor a link of the owner's review, if a yard has come between"
+    assert gap[wild].min() > 74, "nor a link that the owner keeps, if a yard has come between"
     ride = KINDS[net.way] == "forest ride"
     assert (net.behind == (ride & (gap < 75))).all() and net.behind.sum() >= 2
     assert net.needed[made.at(1000, 1230)] and not net.needed[made.at(1000, 1000)], "there a loop may take some gravel"
@@ -466,7 +466,7 @@ def test_land_without_a_path_is_there(made):
     (_, low), (_, high) = (shapely.get_coordinates(shapely.get_point(links, k)).T - [[X], [Y]] for k in (0, -1))
     up = (np.minimum(low, high) > -500) & (np.maximum(low, high) < -400)  # there the ground rises by 50 % to the south
     assert up.any() and (0.5 * np.abs(high - low) / shapely.length(links))[up].max() < 0.36, "aslant, not straight up"
-    assert made.km("no path", 1001, 1540, 1100, 1560) == pytest.approx(99, abs=2), "a link that a reviewed loop uses"
+    assert made.km("no path", 1001, 1540, 1100, 1560) == pytest.approx(99, abs=2), "a link that the owner keeps"
 
 
 def test_hard_ground(made):

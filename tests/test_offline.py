@@ -959,7 +959,7 @@ def test_side_slopes(monkeypatch):
     assert park._side_slopes(np.array([along, up], dtype=object)) == pytest.approx([0.6, 0.0], abs=0.01)
 
 
-# ------------------------------------------------------------------------------- what the review of 2026-12-23 found
+# ------------------------------------------------------------------------------- what once went wrong
 
 
 def _small_park(

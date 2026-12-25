@@ -16,7 +16,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import ToolAnnotations
 from pydantic import Field
 
-from . import checks, coords, output, places, review, routes, services
+from . import checks, coords, output, places, routes, services
 from . import park as parks
 from .park import HOME, NotReady
 from .routes import NoRoute
@@ -457,9 +457,7 @@ def park_data(
 def main() -> None:
     """`estonian-hiking-trails-mcp` serves agents over stdin and stdout. With `refresh` it downloads what is over a
     week old, with `refresh --all` everything. With `tracks FILE.gpx ...` it takes in your own GPS tracks, in place of
-    those it had: where you have walked is a way. They stay in the data folder on this computer. With `review "west of
-    Võsu"` it searches all loops there that do not repeat each other, and shows them in the browser, where you say what you
-    think of each; `review` alone opens the same page again."""
+    those it had: where you have walked is a way. They stay in the data folder on this computer."""
     if sys.argv[1:2] == ["refresh"]:
         try:
             failed = parks.refresh(everything="--all" in sys.argv, say=lambda text: print(text, flush=True))
@@ -473,11 +471,6 @@ def main() -> None:
             sys.exit(f"{type(e).__name__}: {e}")
         print(f"{km:.1f} km on {days} days in and up to 1 km around the park. They are now part of the network.")
         return
-    if sys.argv[1:2] == ["review"]:
-        try:
-            return review.main(sys.argv[2:])
-        except (NoRoute, NotReady, services.ServiceError) as e:
-            sys.exit(str(e))
     if len(sys.argv) > 1:
         sys.exit(main.__doc__)
     mcp.run()

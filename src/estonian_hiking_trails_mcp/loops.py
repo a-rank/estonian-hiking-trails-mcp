@@ -42,9 +42,9 @@ def worth(cost, length, area, doors=0):
     in a small loop and in a large one, so that a loop does not get better by getting smaller. Hooks come off besides, see `BENT`.
 
     `cost` is the length in metres of path that are as good, `area` the land inside, `doors` how many of its points are at an asphalt
-    road. The numbers were chosen by a review of 190 loops, see tests/test_owner.py. Chosen on half of the places where a better way was
-    shown there, they agree with 86 % of the others; and of a good loop and a refused one this prefers the good one in 88 of 100 pairs
-    of short loops, and in 98 of the long."""
+    road. The numbers were chosen by what a hiker said of 190 loops. Chosen on half of the places where they showed a better way, they
+    agree with 86 % of the others; and of a good loop and a refused one this prefers the good one in 88 of 100 pairs of short loops,
+    and in 98 of the long."""
     with np.errstate(divide="ignore", invalid="ignore"):
         shape = np.log(np.maximum(4 * np.pi * np.abs(area) / length**2, 1e-6))
         return ROUND * shape - 2 * np.log(cost / length) + LONG * np.log(length / 1000) + DOOR * (np.asarray(doors) > 0)
@@ -649,7 +649,7 @@ def from_one_end(nodes: list[int]) -> list[int]:
 
 def hooks(spots: np.ndarray, step: float) -> float:
     """The share of a loop that lies in a hook: one walks 200 m to 1 km and ends less than a third of that from where one was. Half
-    of the loops that a review refused for their shape have over 60 % of these, and half of the good ones less than 20 %. The spots lie
+    of the loops that a hiker refused for their shape have over 60 % of these, and half of the good ones less than 20 %. The spots lie
     evenly along the loop, `step` metres apart."""
     n, (least, most, times) = len(spots), HOOK
     first, last = max(1, round(least / step)), min(int(most / step), n // 2 - 1)

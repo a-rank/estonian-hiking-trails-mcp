@@ -28,7 +28,7 @@ dev = [
 testpaths = ["tests"]
 markers = [
     "live: asks the real map services",
-    "slow: searches on the real map, or makes a whole page; left out by --quick",
+    "slow: searches on the real map; left out by --quick",
     "connects: needs programs that talk to each other on this computer; skipped where a sandbox forbids that",
 ]
 addopts = "-m 'not live'"

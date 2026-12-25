@@ -15,9 +15,10 @@ import shapely
 from mcp import Client
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import dijkstra
+from scipy.spatial import cKDTree
 from shapely.geometry import LineString, Point
 
-from estonian_hiking_trails_mcp import checks, coords, mend, output, places, routes, server, services, witness
+from estonian_hiking_trails_mcp import checks, coords, output, places, routes, server, services, witness
 from estonian_hiking_trails_mcp import park as parks
 from estonian_hiking_trails_mcp.park import WAY_NAMES
 
@@ -103,7 +104,7 @@ def test_zones_agree_with_the_rules(park):
 
 def test_the_saved_network_is_not_out_of_date(park):
     """What the program uses is what it would build now. Else FORMAT in park.py was not raised after a change, and the program goes on
-    with the network of the earlier code until the map is renewed. Links that the loops of a review use may differ a little."""
+    with the network of the earlier code until the map is renewed. Links that the owner keeps may differ a little."""
     try:
         made_by, saved = pickle.loads((parks.DATA / "park.pickle").read_bytes())
     except Exception:  # of an older version, or broken off
@@ -1044,9 +1045,11 @@ def test_loops_near_a_place(park):
 
 
 def _rings_of(park, links, found):
-    """Loops that a search has found, as rings of links."""
+    """Loops that a search has found, as rings of links: by the points of the network that they come to."""
+    tree = cKDTree(park.network.nodes)
     for r in found:
-        nodes = [v for piece in mend.trace(park.network, r.line) for v in piece]
+        far, near = tree.query(shapely.get_coordinates(r.line))
+        nodes = near[far < 0.7].tolist()  # a way may end 0.6 m beside its node
         nodes = [v for v, last in zip(nodes, [None, *nodes]) if v != last]
         if ring := links.ring(nodes if nodes[0] == nodes[-1] else [*nodes, nodes[0]]):
             yield ring

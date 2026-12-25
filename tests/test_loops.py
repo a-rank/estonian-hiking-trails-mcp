@@ -8,7 +8,7 @@ import pytest
 import shapely
 from shapely.geometry import LineString
 
-from estonian_hiking_trails_mcp import coords, loops, mend, routes
+from estonian_hiking_trails_mcp import coords, loops, routes
 
 
 def _net(points, ends, cost=None):
@@ -432,34 +432,6 @@ def test_what_is_better():
     assert loops.worth(*circle(1000), 3) == pytest.approx(loops.worth(*circle(1000)) + loops.DOOR)
     assert loops.worth(*circle(1000), 1) == loops.worth(*circle(1000), 5), "one place to begin is enough"
     assert loops.worth(6000, 6000, -(1500**2)) == loops.worth(6000, 6000, 1500**2), "whichever way round"
-
-
-def test_an_old_loop_on_a_new_network():
-    """The pieces of it that are still there, in its order, wherever it begins."""
-    net = _net(
-        [(0, 0), (300, 0), (600, 0), (600, 400), (300, 400), (0, 400), (300, 200)],
-        [(0, 1), (1, 2), (2, 3), (4, 5), (5, 0), (1, 6), (6, 4)],
-    )  # between 3 and 4 there is no way any more
-    corners = [(0, 0), (300, 0), (600, 0), (600, 400), (300, 400), (0, 400), (0, 0)]
-    whole = LineString(corners)
-    assert mend.trace(net, whole) == [[4, 5, 0, 1, 2, 3]]
-    later = LineString([(600, 200), (600, 400), (0, 400), (0, 0), (600, 0), (600, 200)])
-    assert mend.trace(net, later) in ([[4, 5, 0, 1, 2]], [[4, 5, 0, 1, 2, 3]]), "it begins in the middle of a way"
-    turned = mend.trace(net, LineString(corners[::-1]))
-    assert turned == [[3, 2, 1, 0, 5, 4]]
-    rounded = LineString([(x + 0.05, y - 0.05) for x, y in corners])
-    assert mend.trace(net, rounded) == [[4, 5, 0, 1, 2, 3]]
-    assert mend.trace(net, LineString([(0, 900), (500, 900), (500, 1200), (0, 900)])) == []
-
-
-def test_an_old_loop_cuts_a_corner_of_the_new_network():
-    """A link that once left the way at a flat angle, 10 m before the node, now begins at the node with a hook of 2 m."""
-    net = _net([(0, 0), (300, 0), (600, 62), (600, 400), (0, 400)], [(0, 1), (1, 2), (2, 3), (3, 4), (4, 0)])
-    net.lines[1] = LineString([(300, 0), (300, 2), (600, 62)])
-    loop = LineString([(0, 0), (290, 0), (600, 62), (600, 400), (0, 400), (0, 0)])
-    assert mend.trace(net, loop) == [[0, 1, 2, 3, 4, 0]]
-    net.lines[1] = LineString([(300, 0), (300, 5), (600, 65)])
-    assert all((1, 2) not in zip(piece, piece[1:]) for piece in mend.trace(net, loop)), "5 m beside it is another way"
 
 
 def test_the_nearest_way_that_two_loops_share():
