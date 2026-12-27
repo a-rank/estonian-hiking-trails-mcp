@@ -134,6 +134,16 @@ def ridges(heights: np.ndarray, west: float, north: float, drop: float = 1.0, sh
     return _lines_over(column, row, x, y, fall, drop, west, north, shortest)
 
 
+def bog_ridges(heights: np.ndarray, west: float, north: float, bogs: np.ndarray, others: np.ndarray) -> np.ndarray:
+    """In bogs, and between two that lie close together, ridges half as high and half as long as those of `ridges`: there such a one is the
+    dry way through, with taller trees. Elsewhere the ground is full of such waves. Without what the `others` cover."""
+    wet = shapely.get_parts(shapely.buffer(shapely.buffer(shapely.union_all(bogs), 100), -100))
+    whole = shapely.union_all([shapely.Polygon(p.exterior) for p in wet if p.area > 10e4])  # with the islands in it
+    low = shapely.intersection(ridges(heights, west, north, drop=0.5, shortest=100), whole)
+    parts = shapely.get_parts(shapely.difference(low, shapely.union_all(shapely.buffer(others, 20))))
+    return parts[(shapely.get_type_id(parts) == 1) & (shapely.length(parts) > 50)]
+
+
 def edges(heights: np.ndarray, west: float, north: float, drop: float = 2.0, shortest: float = 200) -> np.ndarray:
     """The edges of terraces, escarpments and valleys: on one side the ground falls `drop` metres or more within 50 m, on
     the other it is level, and at most half a metre higher within 20 m. They are the crests of the ground less what it is

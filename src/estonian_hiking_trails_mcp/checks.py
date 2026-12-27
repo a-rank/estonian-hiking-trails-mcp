@@ -7,6 +7,7 @@ check, and the planner's own mistakes would show.
 from __future__ import annotations
 
 import datetime as dt
+import itertools
 import re
 from collections import defaultdict
 from dataclasses import replace
@@ -222,6 +223,21 @@ def _in_water(park: Park, line: LineString, told: list[float]) -> list[tuple[flo
     return out
 
 
+def _in_bogs(park: Park, line: LineString, ways: list) -> list[tuple[float, float, str]]:
+    """Where a line runs through a bog, but not on asphalt or gravel: after how many metres, for how many, and what bog it is, with a road or
+    path or without one."""
+    how = {way: "with no road or path" for way in (*SOFT_NAMES, None)} | dict.fromkeys(parks.FIRM, "on a road or path")
+    out = []
+    for at, metres, bog in park.wetlands.along(line):
+        cuts = [at, *np.arange(at // STEP + 1, np.ceil((at + metres) / STEP)) * STEP, at + metres]
+        steps = [(a, b, how.get(ways[min(int((a + b) / 2 // STEP), len(ways) - 1)])) for a, b in zip(cuts, cuts[1:])]
+        for words, some in itertools.groupby(steps, lambda step: step[2]):
+            if words:
+                some = list(some)
+                out.append((some[0][0], some[-1][1] - some[0][0], f"{bog} {words}"))
+    return out
+
+
 def _over_fields(park: Park, line: LineString) -> list[tuple[float, str]]:
     """Where a line leads over a field with no road or path of the official map."""
     net = park.network
@@ -314,7 +330,10 @@ def _closed(park: Park, line: LineString, day: dt.date | None, points: np.ndarra
     return out
 
 
-DANGER = ("no bridge", "in the water", "through a yard", "over a field")  # what a choice between routes has to know
+# One can walk over a raised bog, but hardly over another one where no road or path leads.
+SOAKED = tuple(f"{bog} with no" for name, bog in parks.WETLANDS.items() if name != "Raba")
+# What a choice between routes has to know.
+DANGER = ("no bridge", "in the water", "through a yard", "over a field", *SOAKED)
 SMALL = "1-2 m wide"  # a ditch that one steps over
 
 
@@ -399,14 +418,16 @@ def check(park: Park, route: Route, day: dt.date | None) -> dict:
         if metres > 5 and way_at(at + metres / 2) not in ("public road", "main road")
     ]
     crossed, open_streams = _streams(park, line)
-    wet = [
-        (at, metres) for at, metres, _ in park.wetlands.along(line) if way_at(at + metres / 2) in (*SOFT_NAMES, None)
-    ]
+    wet, bogs = _in_bogs(park, line, ways), defaultdict(float)
+    for _, metres, kind in wet:
+        bogs[kind] += metres / 1000
     outside = lambda e, w: (  # noqa: E731
         "no way mapped"
         if e < 0
         else f"{w}, hard in OpenStreetMap"
         if net.gravelled[e]
+        else f"{w} through a fen"
+        if net.soaked[e]
         else f"{w} outside the forest"
         if w in SOFT_NAMES
         else _road(net, e)
@@ -449,7 +470,11 @@ def check(park: Park, route: Route, day: dt.date | None) -> dict:
     if perhaps := _where([e >= 0 and net.good[e] and net.graded[e] >= 0.5 for e in edges], line, 0.05):
         look.append(f"km {perhaps}: earth in the official map, but a good track in OpenStreetMap: perhaps gravel")
     look += _steep(line)
-    look += [f"km {_km(at)}: {metres:.0f} m in a wetland" for at, metres in wet if metres > 20]
+    look += [
+        f"km {_km(at)}: {metres:.0f} m of {kind}"
+        for at, metres, kind in wet
+        if metres > (parks.FEN if kind.startswith(SOAKED) else 20)
+    ]
     look += [f"km {_km(at)}: {words}" for at, words in _in_water(park, line, [at for at, *_ in open_streams])]
     look += [f"km {_km(at)}: {words}" for at, words in _over_fields(park, line)]
     if yards:
@@ -493,6 +518,7 @@ def check(park: Park, route: Route, day: dt.date | None) -> dict:
         "ground": {w: share([v == w for v in ways]) for w in WAY_NAMES if w in ways}
         | ({"no way mapped": share([v is None for v in ways])} if None in ways else {}),
         "along_ridges": share([net.high[e] if e >= 0 else 0 for e in edges]),
+        "km_in_bogs": {kind: v for kind, km in sorted(bogs.items()) if (v := round(km, 2))} or "none",
         "km_off_forest_ways": round(sum(o["to_km"] - o["from_km"] for o in other), 2),
         "off_forest_ways": other,
         "km_unconfirmed": round(sum(doubt) * STEP / 1000, 2)
@@ -575,6 +601,7 @@ def summary(full: dict) -> dict:
         "start_place",
         "ground",
         "along_ridges",
+        "km_in_bogs",
         "km_off_forest_ways",
         "km_unconfirmed",
         "on_marked_trails",

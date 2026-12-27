@@ -27,23 +27,22 @@ Plans new hiking routes in Lahemaa National Park, Estonia, on a local copy of th
 The owner's rules:
 1. Paths and earth roads first, then forest clearings ("forest ride", siht) and ridges: at least half of a route. The rest is \
 on beaches, the sea shore, river and ditch banks, and short links ("no path"). Past houses only on a road or path, never \
-behind them. Asphalt or gravel only for that, 300 m at most. No fields.
+behind them. Asphalt or gravel only for that, 300 m at most. No fields. Fens (madalsoo, soovik) only on a road or path; raised \
+bogs (raba) are fine.
 2. A loop never crosses its own path or a major asphalt road (numbered state road), is no rectangle, and makes no detours. \
 Gravel roads may be crossed. Under 5 km is short.
 3. Closed zones are not left out: the user decides. Always name them, with the season and the km.
-4. Parking only matters if the user asks for it. Then the car stands on an asphalt or gravel road.
+4. Parking only matters if the user asks for it: then the car stands on an asphalt or gravel road.
 search_routes keeps to them; after plot_route see ground, km_off_forest_ways, crosses_itself, major_asphalt_roads_crossed.
 
 Steps: search_routes finds new routes in a part of the park (`area`) or near a place (`near`). plot_route goes through \
-points you choose; draw_map of a place shows the land to choose them from. Then check_route, and draw_map to look at the \
+points you choose; draw_map of a place shows the land for that. Then check_route, and draw_map to look at the \
 route. With `km`, draw_map shows close-ups of the spots in look_at_on_site: in "relief" a real path is a thin line, in \
 "trees" an open clearing is a white or green one. export_gpx makes the file for a phone.
 
-km_unconfirmed is the length on ways that only one map shows, with no gap in the trees to confirm them. Over half of these \
-may be gone. Tell the user where they are.
+km_unconfirmed: on ways that only one map shows, and no gap in the trees. Over half of these may be gone: tell the user where.
 
-Always tell the user where the route starts, that it comes from maps and is not tried out, what to look at on site, and \
-which parts are closed and when.
+Always tell the user where the route starts, that it comes from maps and is not tried out, and what to look at on site.
 
 Rules the tools can't check: private land may be walked unless it is fenced or marked, but not through yards. Camping and \
 fires only at prepared, marked places. A group over 10 needs the consent of Keskkonnaamet in a special management zone \
@@ -298,7 +297,7 @@ def plot_route(
 ) -> dict:
     """Plot the best way on mapped roads and paths through points that you choose, in order. Call this when you or the
     user know where the route should go, or to change a route: add a point that pulls it to another way. It keeps to
-    paths, earth roads and forest clearings, in this order, off its own path and out of yards where it can; closed zones
+    paths, earth roads and forest clearings, in this order, off its own path and out of yards and fens where it can; closed zones
     on it are named. Where only other ground connects the points it takes the least of it. If km_off_forest_ways is not 0
     or crosses_itself is not "no", move the points or change their order; check_route says where the trouble is."""
     park, day = parks.load(), _day(date)
@@ -319,7 +318,7 @@ def check_route(
     date: Day = "",
 ) -> dict:
     """Check a route for a date before you recommend it: closed zones, the ground, every stretch off the forest ways,
-    climb, land owners, yards, fields, streams with no bridge, wetlands, sights and camp sites, and a list of what to look at
+    climb, land owners, yards, fields, streams with no bridge, bogs, sights and camp sites, and a list of what to look at
     on site; the way from a stop or the car to its start has the same check of its own. Also checks a GPX file from
     elsewhere. Give the user the lists and what is not in the data."""
     park = parks.load()

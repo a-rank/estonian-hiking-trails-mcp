@@ -80,6 +80,8 @@ def _land() -> dict[str, list]:
             _road(*path, (1010, 200), (1010, 300)),  # 60 m from where the ridge ends
             _road(*path, (1000, -420), (1300, -420)),
             _road(*path, (1000, -490), (1300, -490)),  # 70 m from the one before, and 35 m higher
+            _road(*path, (2200, 900), (2500, 900)),  # through a fen
+            _road(*path, (2200, 830), (2300, 830)),  # near where the strip under a power line ends at that fen
         ],
         "rides": [
             (LineString([(400, 520), (400, 880)]), {}),  # ends 20 m before a road on both sides
@@ -92,6 +94,9 @@ def _land() -> dict[str, list]:
             (LineString([(1130, 1210), (1130, 1450)]), {}),  # through a pond
             (LineString([(650, 630), (850, 630)]), {}),  # through a quagmire
             (LineString([(-396, 580), (-396, 700)]), {}),  # along in the broad river
+            (LineString([(2200, 1000), (2500, 1000)]), {}),  # through a fen
+            (LineString([(2200, 1100), (2500, 1100)]), {}),  # over the tip of one
+            (LineString([(2200, 1300), (2500, 1300)]), {}),  # over a raised bog
         ],
         "yards": [
             (box(560, 1050, 580, 1070), {}),
@@ -104,6 +109,11 @@ def _land() -> dict[str, list]:
         "wetlands": [
             _kind(box(1500, 1300, 1650, 1500), "Raba", puis_tekst="Ei"),
             _kind(box(700, 600, 760, 660), "Õõtsik", puis_tekst="Ei"),
+            _kind(box(2300, 850, 2340, 1050), "Madalsoo", puis_tekst="Ei"),
+            _kind(box(2340, 850, 2345, 1050), "Soovik", puis_tekst="Ei"),
+            _kind(box(2380, 1080, 2384, 1120), "Madalsoo", puis_tekst="Jah"),
+            _kind(box(2200, 1250, 2450, 1500), "Raba", puis_tekst="Ei"),  # one bog, cut in two where trees begin
+            _kind(box(2450, 1250, 2700, 1500), "Raba", puis_tekst="Jah"),
         ],
         "forests": [(box(-1100, -1100, 3100, 1690) - box(300, 1300, 420, 1420) - box(-900, 1000, -500, 1400), {})],
         "fields": [(box(300, 1300, 420, 1420), {})],
@@ -129,7 +139,10 @@ def _land() -> dict[str, list]:
             _kind(LineString(sea.coords), "Selge"),
         ],
         "open": [_kind(box(0, 1640, 400, 1700), "Liivane ala")],
-        "power": [(LineString([(1800, 150), (1800, 700)]), {"nimipinge": 10})],
+        "power": [
+            (LineString([(1800, 150), (1800, 700)]), {"nimipinge": 10}),
+            (LineString([(2320, 600), (2320, 1200)]), {"nimipinge": 10}),  # through the fen
+        ],
         "bans": [(box(1500, 1000, 1640, 1200), {"id": 7, "tyyp": "x", "aeg": "01.02-31.08 keeld", "tapsustus": ""})],
         "zones-managed": [(box(1500, 1000, 1640, 1200), {"id": 7, "nimi": "Lahemaa RP, Hara soo skv."})],
         "parcels": [
@@ -206,6 +219,8 @@ def _write(folder, layers):
     )  # low land with a ridge of 3 m; in the far south a steep slope and a terrace
     ground = 1.5 + 3 * np.exp(-(((y - 245) / 25) ** 2)) * ((x > 200) & (x < 950))
     ground += 0.5 * np.clip(-400 - y, 0, 100) + 5 / (1 + np.exp((y + 750) / 10))
+    for row, west, east in ((1385, 2250, 2650), (-205, 200, 600)):  # two low ones, in the raised bog and in the forest
+        ground += 0.8 * np.exp(-(((y - row) / 20) ** 2)) * ((x > west) & (x < east))
     np.savez_compressed(
         folder / "layers" / "heights.npz", grid=np.round(10 * ground).astype(np.int16), west=X - 1000, north=Y + 2900
     )
@@ -469,12 +484,12 @@ def test_land_without_a_path_is_there(made):
         "ridge": 550,  # the rest of it has a path
     }
     for kind, metres in drawn.items():
-        assert made.km(kind, x0=0, y0=0) == pytest.approx(metres, rel=0.1), kind
+        assert made.km(kind, x0=0, y0=0, x1=2100) == pytest.approx(metres, rel=0.1), kind
     assert made.km("ridge", y1=0) == pytest.approx(2 * 661 + 2000, rel=0.05), (
         "the edge of the terrace, up to 1 km from the park"
     )
     crest = shapely.get_coordinates(made.net.lines[KINDS[made.net.way] == "ridge"]) - (X, Y)
-    x, y = max(crest[crest[:, 1] > 0], key=lambda point: point[0])
+    x, y = max(crest[(crest[:, 1] > 0) & (crest[:, 0] < 2100)], key=lambda point: point[0])
     assert x > 930 and "no path" in made.kind((x + 1010) / 2, y), "from its end straight on to the next path"
     assert made.km("shore", 1010, 1650, 1990, 1750) == 0, "in the reeds"
     assert made.km("no path", 1250, 260, 1450, 290) == pytest.approx(30, abs=10), "one link, from path to path"
@@ -484,6 +499,31 @@ def test_land_without_a_path_is_there(made):
     up = (np.minimum(low, high) > -500) & (np.maximum(low, high) < -400)  # there the ground rises by 50 % to the south
     assert up.any() and (0.5 * np.abs(high - low) / shapely.length(links))[up].max() < 0.36, "aslant, not straight up"
     assert made.km("no path", 1001, 1540, 1100, 1560) == pytest.approx(99, abs=2), "a link that the owner keeps"
+
+
+def test_through_a_fen_only_on_a_road_or_path(made):
+    """And over a raised bog on whatever is there. A clearing may touch a fen, and what ends at one leads on from there."""
+    net, fen = made.net, shapely.transform(box(2300, 850, 2345, 1050), lambda c: c + (X, Y))
+    of = lambda *place: (bool(net.soaked[e := made.at(*place)]), bool(net.good[e]))  # noqa: E731
+    assert of(2320, 900, "path") == (False, True) and of(2320, 1000, "forest ride") == (True, False)
+    assert of(2382, 1100, "forest ride") == (False, True), "over 4 m of one"
+    assert of(2350, 1300, "forest ride") == (False, True), "over a raised bog"
+    wild = np.isin(KINDS[net.way], park.WILD)
+    assert shapely.length(shapely.intersection(net.lines[wild], fen)).max() <= park.FEN, "nor on land without a path"
+    strips = [made.km("power line", y0=a, x0=2310, y1=b, x1=2330) for a, b in ((590, 855), (855, 1045), (1045, 1210))]
+    assert strips == pytest.approx([252, 0, 152], abs=6), "up to the fen, and from there on"
+    assert "no path" in made.kind(2310, 841), "and from its edge to the next path"
+    assert net.fen[made.at(2320, 900, "path")] > 40, "both kinds of wet ground together"
+    kinds = [(kind, round(shape.area)) for kind, shape in zip(made.park.wetlands.values, made.park.wetlands.shapes)]
+    assert ("raised bog (raba)", 125_000) in kinds and ("wet ground (soovik)", 1000) in kinds, (
+        "a bog is one, whatever grows on it"
+    )
+
+
+def test_a_low_ridge_is_a_way_in_a_bog_only(made):
+    assert made.km("ridge", 2200, 1340, 2700, 1420) == pytest.approx(400, abs=40)
+    assert made.km("ridge", 100, -260, 700, -140) == 0
+    assert made.net.high[made.at(2450, 1385, "ridge")] == 1
 
 
 def test_hard_ground(made):
@@ -600,11 +640,11 @@ def test_another_network_needs_another_number(made):
 
 
 NUMBERS = {
-    "FORMAT": 35,
-    "path": 4930,
+    "FORMAT": 36,
+    "path": 5330,
     "earth road": 2510,
     "own track": 733,
-    "forest ride": 2980,
+    "forest ride": 3880,
     "gravel path": 0,
     "gravel road": 2000,
     "paved path": 0,
@@ -615,11 +655,11 @@ NUMBERS = {
     "shore": 1085,
     "ditch bank": 400,
     "river bank": 1857,
-    "ridge": 3800,
-    "power line": 380,
-    "no path": 6752,
-    "way": 273876,
-    "open": 32043,
+    "ridge": 4194,
+    "power line": 785,
+    "no path": 7726,
+    "way": 303753,
+    "open": 35116,
     "behind": 300,
     "needed": 2769,
     "yard": 11952,
@@ -627,41 +667,43 @@ NUMBERS = {
     "zones": 363,
     "marked": 644,
     "private": 9844,
-    "wet": 276,
+    "wet": 1295,
+    "fen": 9802,
     "bare": 461,
     "field": 335,
-    "forest": 31532,
+    "forest": 34605,
     "ford": 5216,
     "known": 1865,
     "hard": 195,
     "gap": 1752,
     "alone": 310,
-    "official": 13210,
+    "official": 13610,
     "linked": 170,
     "graded": 160,
-    "grade": 133,
+    "grade": 140,
     "broken": 130,
     "walked": 833,
     "own": 733,
-    "high": 4000,
+    "high": 4394,
     "island": 610,
-    "length": 2869439,
+    "length": 3139806,
     "gravelled": 195,
     "surfaced": 6695,
-    "good": 25067,
-    "sure": 21243,
+    "good": 28040,
+    "soaked": 100,
+    "sure": 23016,
     "loud": 6303,
-    "cost": 19640066,
+    "cost": 20282215,
     "parcels": 3,
     "yards": 6,
-    "wetlands": 2,
+    "wetlands": 6,
     "streams": 6,
     "crossings": 3,
     "barriers": 1,
     "water": 3,
     "fields": 1,
     "walks": 2,
-    "nodes": 363,
+    "nodes": 398,
     "fords": 4,
     "sights": 9,
 }

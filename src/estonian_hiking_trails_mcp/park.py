@@ -37,7 +37,7 @@ from . import coords, land, services, tracks, witness
 HOME = Path(__file__).resolve().parents[2]
 DATA = Path(os.environ.get("ESTONIAN_HIKING_TRAILS_DATA") or HOME / "data")
 OWNER = HOME / "owner.json"  # what the owner knows better than the maps: {"earth": [{"line": [[lat, lon], ...]}]}
-FORMAT = 35  # raise it when the pickled classes below change, or what they work out: the park is then built again
+FORMAT = 36  # raise it when the pickled classes below change, or what they work out: the park is then built again
 
 PARK = "querySingle('eelis:kr_kaitseala','shape','sys_id=784')"  # an attribute called id would need quotes
 MARGIN = 1000  # metres around the park, so that a way along its border can be checked too
@@ -104,7 +104,7 @@ WAYS = {
     "shore": 1.6,  # the rest of the sea shore, where the map draws a clear line and no reeds
     "ditch bank": 1.8,
     "river bank": 2.0,  # streams too
-    "ridge": 1.6,  # also the edge of a terrace, an escarpment or a valley
+    "ridge": 1.6,  # also the edge of a terrace, an escarpment or a valley, and in bogs a lower one, see land.bog_ridges
     "power line": 1.8,  # the strip that is kept open through the forest
     "no path": 3.0,  # straight over natural land from one way to the next
 }
@@ -120,6 +120,7 @@ WILD = (
     "no path",
 )
 SOFT = np.array([w in ("path", "earth road", "own track", "forest ride", *WILD) for w in WAYS])
+FIRM = ("path", "earth road", "own track")  # somebody walks there, so that one gets through a fen too
 ROADS = np.array([w in ("gravel road", "paved road", "public road", "main road") for w in WAYS])  # for the car
 # Numbered state roads, all of asphalt: not even crossed.
 MAJOR = np.array([w in ("public road", "main road") for w in WAYS])
@@ -136,9 +137,17 @@ WADE = 4
 # of a house, not around its backyard. With 50 m some loops still did that.
 OFF_YARDS = 75
 CLOSE = 20  # metres that what only the owner has walked keeps off yards
+FEN = 5  # metres of a fen that a way with no road or path may touch: the map is no more exact than that
+IN_FEN = 10.0  # metres that each metre through one costs more, if somebody wants a route that leads there
 LEAD_ON = 150  # metres from the end of a ridge, a bank or a strip to the next way, up to which one goes on to it
 SHORT_CUT = 300  # metres: the longest stretch with no path
 
+WETLANDS = {  # what the base map draws with brown dashes, blue dashes, blue tufts, and as moss that floats
+    "Raba": "raised bog (raba)",
+    "Madalsoo": "fen (madalsoo)",
+    "Soovik": "wet ground (soovik)",
+    "Õõtsik": "quagmire (õõtsik)",
+}
 OWNERS = {"Eraomand": "private", "Riigiomand": "state", "Munitsipaalomand": "municipal"}
 STREAM_KINDS = {"Jõgi": "river", "Oja": "stream", "Kraav": "ditch", "Peakraav": "main ditch"}
 STREAM_WIDTHS = {"1-2 m": 1, "2-4 m": 2, "4-6 m": 4, "6-8 m": 6, "Telg": 8}  # Telg: drawn as an area, so over 8 m
@@ -342,6 +351,7 @@ class Network:
     marked: np.ndarray  # share within 20 m of a marked trail
     private: np.ndarray  # share on private land
     wet: np.ndarray  # share in a wetland
+    fen: np.ndarray  # metres in a fen or on wet ground
     bare: np.ndarray  # share on open land that is no field, hayfield or yard
     field: np.ndarray  # share over a field, also a small one that counts as an opening in the forest
     forest: np.ndarray  # share in the forest, clearings included
@@ -384,6 +394,11 @@ class Network:
         # Over a field only a road or path that the official map has: a clearing ends there, a marked trail leads round it by
         # now or not, and what only OpenStreetMap knows may have been ploughed long ago.
         self.good &= self.off_fields
+        # Through a fen only a road or path: its water comes from the ground, and stands high for months. A raised bog lives on rain, and one
+        # can walk over it.
+        firm = ~SOFT[self.way] | np.isin(self.way, [WAY_NAMES.index(w) for w in FIRM])
+        self.soaked = (self.fen > FEN) & ~firm
+        self.good &= ~self.soaked
         # What stands behind each way. 3: not compared, 2: OpenStreetMap besides ETAK, 1: one map and a gap in the trees,
         # 0: one map only. A track in OpenStreetMap needs no second source: 78 % of these leave a groove in the ground, of
         # those on both maps 82 %. Of its paths only 22 % do, no more than of those in ETAK alone; on both maps it is 37 %.
@@ -399,7 +414,7 @@ class Network:
         self.cost = self.length * np.array(list(WAYS.values()))[self.way] * (1 + 0.5 * self.wet)
         self.cost *= np.where(self.gravelled, WAYS["gravel road"], np.where(SOFT[self.way] & ~self.good, OPEN_LAND, 1))
         self.cost *= np.where(self.good & (self.way != WAY_NAMES.index("ridge")), 1 - HIGH * self.high, 1)
-        self.cost += IN_YARD * np.where(self.numbered, 0.1, 1) * self.yard
+        self.cost += IN_YARD * np.where(self.numbered, 0.1, 1) * self.yard + IN_FEN * self.soaked * self.fen
         self.cost += np.select([self.ford >= WADE, self.ford >= 2, self.ford > 0], [2000.0, 300.0, 100.0], 0.0)
         self.cost += np.select([self.grade > 0.5, self.grade > STEEP], [1000.0, 300.0], 0.0)
 
@@ -461,7 +476,7 @@ class Park:
     def asphalt(self) -> np.ndarray:
         """For each node how many metres it is by mapped ways from the nearest asphalt road, if that is under 300 m; else inf."""
         net, n = self.network, len(self.network.nodes)
-        use = ~net.behind & ~np.isin(net.way, [WAY_NAMES.index(w) for w in WILD]) & (net.ford < WADE)
+        use = ~net.behind & ~np.isin(net.way, [WAY_NAMES.index(w) for w in WILD]) & (net.ford < WADE) & ~net.soaked
         (a, b), metres = net.ends[use].T, net.length[use]
         ways = csr_matrix((np.r_[metres, metres], (np.r_[a, b], np.r_[b, a])), shape=(n, n))
         roads = net.ends[np.isin(net.way, [WAY_NAMES.index(w) for w in ("paved road", "public road", "main road")])]
@@ -1074,15 +1089,19 @@ def _network(
     after = len(ways)
     bogs, bog_props = _read("wetlands")
     quagmires = bogs[[p["tyyp_tekst"] == "Õõtsik" for p in bog_props]]  # a mat of moss that floats: never led over it
+    fens = bogs[[p["tyyp_tekst"] not in ("Raba", "Õõtsik") for p in bog_props]]
+    deep = shapely.get_parts(shapely.buffer(shapely.union_all(fens), -FEN / 2))  # without what a way may touch
+    deep = deep[~shapely.is_empty(deep)]
     water = np.concatenate([_read("lakes")[0], quagmires])
     yards = _read("yards")[0]
     # Nobody walks over a field, not even a small one that counts as an opening in the forest. Along the ditch at its edge
     # one may.
     fields = _fields().shapes
     shut = np.concatenate([water, shapely.buffer(yards, OFF_YARDS), fields])
-    keep_off = STRtree(np.concatenate([shapely.buffer(yards, OFF_YARDS - 0.5), fields]))
+    keep_off = STRtree(np.concatenate([shapely.buffer(yards, OFF_YARDS - 0.5), fields, deep]))
     broad = [kind == "river" or width >= WADE for kind, width in streams.values]
-    never = [shapely.buffer(yards, CLOSE), fields, water, _read("rivers")[0], shapely.buffer(streams.shapes[broad], 1)]
+    never = [shapely.buffer(yards, CLOSE), fields, deep, water]
+    never += [_read("rivers")[0], shapely.buffer(streams.shapes[broad], 1)]
     never = STRtree(np.concatenate(never))
     day_of: dict[int, str] = {}  # of the ways that only a walk of the owner shows
     for walk, day in sorted(zip(walks.shapes, walks.values), key=lambda v: -v[0].length):
@@ -1101,17 +1120,19 @@ def _network(
     )
     clear = shore[[p["tyyp_tekst"] == "Selge" for p in shore_props]]  # else reeds or a quay
     sands = bare[[p["tyyp_tekst"] == "Liivane ala" for p in bare_props]]
-    crests = [land.ridges(*_ground()), land.edges(*_ground())]
+    ground = _ground()
+    crests = [land.ridges(*ground), land.edges(*ground)]
+    crests.append(land.bog_ridges(*ground, bogs, crests[0]))
     high = np.array([float(p.get("nimipinge") or 0) >= 6 for p in power[1]])
     spans = np.array([q for line in shapely.get_parts(power[0][high]) for q in _pieces(line)], dtype=object)
+    no_path = np.concatenate([shut, deep])
     for kind, extra, off, beside in (
         ("beach", land.beaches(shore, sands), water, 10),
         ("shore", land.beaches(clear, sands, sandy=False), water, 10),
-        ("ditch bank", land.ditch_banks(*waters), shut, 10),
-        ("power line", land.strips(spans, woods.share(spans)), shut, 10),
-        ("river bank", land.river_banks(_read("rivers")[0], *waters), shut, 15),
-        ("ridge", crests[0], shut, 20),
-        ("ridge", crests[1], shut, 20),
+        ("ditch bank", land.ditch_banks(*waters), no_path, 10),
+        ("power line", land.strips(spans, woods.share(spans)), no_path, 10),
+        ("river bank", land.river_banks(_read("rivers")[0], *waters), no_path, 15),
+        *(("ridge", some, no_path, 20) for some in crests),
     ):
         _add_ways(land.without(extra, area, off), ways, cuts, beside, None if off is water else keep_off)
         kinds += [kind] * (len(ways) - len(kinds))
@@ -1122,7 +1143,8 @@ def _network(
         woods.share(some) + _inside(some, STRtree(some), airy) / np.maximum(shapely.length(some), 0.1), 1
     )
     wide = np.array([width >= 2 for _, width in streams.values])
-    barriers = STRtree(np.concatenate([streams.shapes[wide], _read("rivers")[0], shut]))
+    # What ends at a fen may lead on from there, so the fens are a bit smaller here.
+    barriers = STRtree(np.concatenate([streams.shapes[wide], _read("rivers")[0], shut, shapely.buffer(deep, -0.5)]))
     level = lambda some: slopes(some) <= STEEP  # noqa: E731
     # Ridges, banks and the like end in the forest, often a little before the next way.
     follows, soft = (
@@ -1296,6 +1318,7 @@ def _network(
         marked=np.minimum(marked, 1),
         private=share(private),
         wet=share(bogs),
+        fen=_inside(lines, index, fens),
         bare=share(bare),
         field=share(fields),
         forest=woods.share(lines),
@@ -1351,7 +1374,7 @@ def build(tracks_file: Path | None = None) -> Park:
         network=_network(zones, places, streams, crossings, woods, outline.buffer(MARGIN), walks),
         parcels=Shapes(parcels, [(OWNERS.get(p["omvorm"], "other"), p["tunnus"]) for p in parcel_props]),
         yards=layer("yards"),
-        wetlands=layer("wetlands"),
+        wetlands=_wetlands(),
         woods=woods,
         streams=streams,
         crossings=crossings,
@@ -1370,6 +1393,15 @@ def _water() -> Shapes:
             if layer != "wetlands" or p["tyyp_tekst"] == "Õõtsik":
                 shapes.append(shape), names.append(p.get("nimetus") or usual)
     return Shapes(np.array(shapes, dtype=object), names)
+
+
+def _wetlands() -> Shapes:
+    """The bogs with their kinds, each in one piece: the map cuts them where the trees on them change."""
+    shapes, props = _read("wetlands")
+    kinds, out = np.array([WETLANDS.get(p["tyyp_tekst"], "wetland") for p in props], dtype=object), []
+    for kind in dict.fromkeys(kinds):
+        out += [(shape, kind) for shape in shapely.get_parts(shapely.union_all(shapes[kinds == kind]))]
+    return Shapes(np.array([shape for shape, _ in out], dtype=object), [kind for _, kind in out])
 
 
 def _fields() -> Shapes:

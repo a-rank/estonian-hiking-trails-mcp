@@ -35,6 +35,7 @@ def area(x0, y0, x1, y1):
     return box(EAST + x0, NORTH + y0, EAST + x1, NORTH + y1)
 
 
+RAISED = "raised bog (raba)"
 PLACES = [("Koht", "bus stop", "bus stop", -80, 0), ("Suur kivi", "sight", "boulder", 800, -50)]
 
 
@@ -52,7 +53,7 @@ def land(ways, **more):
     ends = np.array([[number.setdefault(tuple(np.round(c, 1)), len(number)) for c in line.coords] for line in lines])
     usual = {
         "open": True, "behind": False, "needed": False, "yard": 0.0, "numbered": False, "zones": 0, "marked": 0.0, "private": 0.0,
-        "wet": 0.0, "bare": 0.0, "field": 0.0, "forest": 1.0, "ford": 0, "known": 1.0, "hard": 0.0, "gap": 0.5, "alone": False,
+        "wet": 0.0, "fen": 0.0, "bare": 0.0, "field": 0.0, "forest": 1.0, "ford": 0, "known": 1.0, "hard": 0.0, "gap": 0.5, "alone": False,
         "official": True, "linked": False, "graded": 0.0, "grade": 0.0, "broken": False, "walked": "", "own": False, "high": 0.0,
         "island": False,
     }  # fmt: skip
@@ -100,7 +101,8 @@ def walk(monkeypatch):
             [(1000, 0), (1302, 0)],
             {"known": 0.0, "gap": 0.0},
         ),  # no way is mapped from here to km 1.44
-        ("ridge", "", [(1438, 0), (1700, 0)], {"high": 1.0, "official": False}),
+        ("ridge", "", [(1438, 0), (1600, 0)], {"high": 1.0, "official": False}),
+        ("ridge", "", [(1600, 0), (1700, 0)], {"high": 1.0, "official": False, "fen": 25.0}),
         ("no path", "", [(1700, 0), (1840, 0)], {"official": False}),
         ("path", "", [(1840, 0), (2000, 0)], {"forest": 0.0, "official": False}),
         ("main road", "Tallinna-Narva", [(250, -300), (250, 300)], {}),
@@ -121,7 +123,10 @@ def walk(monkeypatch):
             (LineString(here((450, -99), (450, 99))), ("river", 8)), (LineString(here((320, -99), (320, -20))), ("ditch", 1)),
         ],
         crossings=[(Point(*here((450, 5))), ""), (Point(*here((350, 30))), "")],  # the second one is too far away to help
-        wetlands=[(area(1100, -20, 1200, 20), ""), (area(930, -20, 980, 20), "")],
+        wetlands=[
+            (area(1100, -20, 1200, 20), RAISED), (area(930, -20, 980, 20), RAISED), (area(480, -20, 525, 20), "fen (madalsoo)"),
+            (area(1303, -20, 1325, 20), RAISED), (area(1640, -20, 1665, 20), "wet ground (soovik)"), (area(1990, -9, 1998, 9), "fen (madalsoo)"),
+        ],
         water=[(area(1500, -20, 1540, 5), "Kahala järv")],
         fields=[(area(1880, -50, 1960, 50), ""), (area(20, -50, 90, 50), "")],
         barriers=[(Point(*here((910, 2))), "")],
@@ -141,7 +146,7 @@ def walk(monkeypatch):
 
 def test_everything_that_a_walk_meets_is_told(walk):
     """Each closed zone with its season, state road, yard, field and water without a bridge, where they are and how long; and nothing
-    that is not so: neither the bridged river, nor the field with a road, nor the bog beside the gravel."""
+    that is not so: neither the bridged river, nor the field with a road, nor the bog that the gravel road leads through."""
     full = checks.check(*walk, MAY)
     facts = ("zone", "closed", "closed_that_day", "metres_inside", "metres_off_the_roads", "from_km")
     assert [tuple(zone[k] for k in facts) for zone in full["closed_zones_on_the_route"]] == [
@@ -162,6 +167,7 @@ def test_everything_that_a_walk_meets_is_told(walk):
     assert full["off_forest_ways"] == [
         {"from_km": 0.9, "to_km": 1.0, "ground": "gravel road Liiva tee"},
         {"from_km": 1.32, "to_km": 1.42, "ground": "no way mapped"},
+        {"from_km": 1.6, "to_km": 1.7, "ground": "ridge through a fen"},
         {"from_km": 1.84, "to_km": 2.0, "ground": "path outside the forest"},
     ]
     assert full["look_at_on_site"] == [
@@ -176,7 +182,10 @@ def test_everything_that_a_walk_meets_is_told(walk):
         "km 0.5 to 0.9: earth in the official map, but a good track in OpenStreetMap: perhaps gravel",
         "km 1.61: steep, 40% up over 20 m",
         "km 1.91: steep, 50% down over 20 m",
-        "km 1.1: 100 m in a wetland",
+        "km 0.48: 45 m of fen (madalsoo) on a road or path",
+        "km 1.1: 100 m of raised bog (raba) with no road or path",
+        "km 1.3: 22 m of raised bog (raba) with no road or path",
+        "km 1.64: 25 m of wet ground (soovik) with no road or path",
         "km 1.5: 40 m lie in the water on the map (Kahala järv): keep to the bank",
         "km 1.88: 80 m over a field, with no road or path on the official map",
         "km 0.6 (40 m), 0.95 (30 m): through a yard; if the road there is private, it is closed unless the owner agrees",
@@ -185,11 +194,14 @@ def test_everything_that_a_walk_meets_is_told(walk):
     ]
     known = {
         "km": 2.0, "loop": False, "crosses_itself": "no", "walking_hours": 0.5, "climb_m": 16, "lowest_m": 10, "highest_m": 26,
-        "km_off_forest_ways": 0.36, "km_unconfirmed": 0.32, "along_ridges": 0.14, "on_marked_trails": 0.25, "walked_before": 0.1,
+        "km_off_forest_ways": 0.46, "km_unconfirmed": 0.32, "along_ridges": 0.14, "on_marked_trails": 0.25, "walked_before": 0.1,
         "walked_twice": 0, "forest": 1.0, "private_parcels": 2, "land_km": {"private": 1.0, "state": 1.0},
         "streams": "3 crossed, 2 of them with no bridge or culvert mapped", "date": "2027-05-01", "data_date": "2026-12-22",
         "start": spot(0, 0), "start_place": "at bus stop Koht", "end": spot(2000, 0),
         "end_place": "1000 m from a gravel road Liiva tee; the nearest bus stop is Mujal, 600 m away, both in a straight line",
+    }  # fmt: skip
+    known["km_in_bogs"] = {
+        "fen (madalsoo) on a road or path": 0.05, "raised bog (raba) with no road or path": 0.12, "wet ground (soovik) with no road or path": 0.03,
     }  # fmt: skip
     assert {k: full[k] for k in known} == known
     seen = [(s["name"], s["km"], s["metres_away"], s["at"]) for s in full["sights"] + full["camp_sites_within_500_m"]]
@@ -214,9 +226,9 @@ def test_the_short_answer_says_what_the_long_one_says(walk):
             f"Esku: closed all year{always}; 60 m of the route, from km 0.52",
             f"Hara soo: closed 1 Feb to 31 Aug{that_day}; the route is outside, but runs along its edge for 20 m at km 1.55",
         ]
-        assert short["things_to_look_at_on_site"] == 16 and short["sights"] == ["Suur kivi"]
+        assert short["things_to_look_at_on_site"] == 19 and short["sights"] == ["Suur kivi"]
         same = "route name km loop crosses_itself major_asphalt_roads_crossed other_roads_crossed walking_hours start start_place"
-        same += " end end_place ground along_ridges km_off_forest_ways km_unconfirmed on_marked_trails walked_before climb_m"
+        same += " end end_place ground along_ridges km_in_bogs km_off_forest_ways km_unconfirmed on_marked_trails walked_before climb_m"
         same += " private_parcels"
         assert {k: short[k] for k in same.split()} == {k: full[k] for k in same.split()}
     park, route = walk

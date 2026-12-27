@@ -296,9 +296,9 @@ def closed_zones(park: Park, day: dt.date | None) -> int:
 def graph(park: Park, shut: int | None, kind: str, area: coords.Bounds | None = None, wild: bool = True) -> Graph:
     """The ways that a route may use. `shut` has the ban zones to keep out of; usually none, because the user decides
     about them. With an area only the ways entirely in it. Unless `wild`, only ways that a map has or the owner walked. Never
-    over a field where the official map has no way, nor along a clearing behind a house.
+    over a field where the official map has no way, nor along a clearing behind a house; and through a fen only on a road or path.
 
-    "any": all of them, for a route through given points. "search", for loops: forest ways and land that one can follow, roads and
+    "any": all of them, also through a fen, for a route through given points. "search", for loops: forest ways and land that one can follow, roads and
     paths of the official map past houses and over open land, and asphalt and gravel that no state road is, at their price. "forest":
     only the first of these. These two stay in the park and on one side of the major asphalt roads. Marked trails, ways without a second
     source and those that the base map lacks look longer than they are. "access": all, for the way from a stop to a route.
@@ -314,8 +314,8 @@ def graph(park: Park, shut: int | None, kind: str, area: coords.Bounds | None = 
             use = ~net.behind & net.off_fields & (net.zones & closed == 0)
             if kind == "access" or not wild:
                 use &= ~LAND[net.way]
-            if kind == "access":
-                use &= net.ford < WADE
+            if kind != "any":  # a river with no bridge ends every try, and so does a fen with no road or path
+                use &= (net.ford < WADE) & ~net.soaked
             if not wild:  # where the map breaks a clearing off, only the land goes on
                 use &= ~net.linked | (net.walked != "")
             if kind == "forest":
@@ -324,7 +324,6 @@ def graph(park: Park, shut: int | None, kind: str, area: coords.Bounds | None = 
                 use &= net.good | net.official & SOFT[net.way] & ~net.gravelled | net.surfaced & ~MAJOR[net.way]
             if kind in ("search", "forest"):
                 use &= park.within & park.quiet & ~net.island
-                use &= net.ford < WADE  # a river with no bridge ends every try
             if area:
                 use &= area.holds(*net.nodes.T)[net.ends].all(1)
                 if not use.any():

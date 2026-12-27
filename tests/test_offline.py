@@ -356,6 +356,7 @@ def test_what_counts_as_a_second_source():
         marked=marked,
         private=np.zeros(m),
         wet=np.zeros(m),
+        fen=np.zeros(m),
         bare=np.zeros(m),
         field=np.zeros(m),
         forest=np.ones(m),
@@ -862,6 +863,28 @@ def test_ridges():
     off = np.abs(points[:, 1] - true)
     assert 1500 < line.length < 1800 and np.quantile(off, 0.95) < 10 and off.max() < 20, "it runs on the crest"
     assert len(land.ridges(ground[50:], 600_000, 6_600_000)) == 0, "neither a low swell nor a step is a ridge"
+
+
+def test_low_ridges_in_bogs():
+    """Half as high and half as long as elsewhere, on the islands in a bog and between two bogs as well, and none twice."""
+    south, east = np.mgrid[0:200, 0:200].astype(float)
+    ridge = lambda row, a, b, high: high * np.exp(-(((south - row) / 2) ** 2)) * ((east >= a) & (east < b))  # noqa: E731
+    ground = ridge(20, 20, 40, 0.8) + ridge(20, 150, 170, 0.8)  # in a bog, and where there is none
+    ground += ridge(40, 20, 27, 0.8) + ridge(40, 60, 100, 0.3)  # too short, and too low
+    ground += ridge(60, 20, 60, 3) + ridge(60, 60, 80, 0.65)  # a high one that goes on as a low one
+    ground += ridge(80, 20, 40, 0.8)  # on an island in the bog
+    ground += ridge(105, 20, 40, 0.8)  # on the strip between two bogs
+    ground += ridge(180, 20, 40, 0.8)  # in a bog that is too small
+    area = lambda x0, y0, x1, y1: box(600_000 + x0, 6_600_000 - y1, 600_000 + x1, 6_600_000 - y0)  # noqa: E731
+    bogs = [area(0, 0, 1200, 1010) - area(150, 680, 450, 960), area(0, 1090, 1200, 1500), area(150, 1750, 450, 1850)]
+    ground, bogs = ground.astype(np.float32), np.array(bogs, dtype=object)
+    (high,) = usual = land.ridges(ground, 600_000, 6_600_000)
+    found = land.bog_ridges(ground, 600_000, 6_600_000, bogs, usual)
+    rows = [(6_600_000 - np.array(line.coords)[:, 1].mean()) / 10 - 0.5 for line in found]
+    assert sorted(np.round(rows).tolist()) == [20, 60, 80, 105]
+    assert all(120 <= line.length <= 230 and line.centroid.x < 601_000 for line in found)
+    assert min(line.distance(high) for line in found) >= 19.9, "only where the high one ends"
+    assert len(land.bog_ridges(ground, 600_000, 6_600_000, bogs[:0], usual)) == 0, "a land without bogs"
 
 
 def test_edges_of_terraces():

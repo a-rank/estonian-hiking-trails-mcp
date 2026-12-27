@@ -22,7 +22,7 @@ X, Y = 600_000.0, 6_600_000.0  # the south-west corner of all the made-up land
 PLAIN = {  # what is known of a way if nothing else is said: a path in the forest, on both maps
     "way": "path", "road": "", "open": True, "behind": False, "needed": False, "yard": 0.0, "numbered": False, "zones": 0, "marked": 0.0,
     "private": 0.0, "wet": 0.0, "bare": 0.0, "field": 0.0, "forest": 1.0, "ford": 0, "fords": (), "sights": (), "known": 1.0, "hard": 0.0,
-    "gap": 0.5, "alone": False, "official": True, "linked": False, "graded": 0.0, "grade": 0.0, "broken": False, "walked": "", "own": False,
+    "fen": 0.0, "gap": 0.5, "alone": False, "official": True, "linked": False, "graded": 0.0, "grade": 0.0, "broken": False, "walked": "", "own": False,
     "high": 0.0, "island": False,
 }  # fmt: skip
 
@@ -382,6 +382,13 @@ WAYS = [  # what a way is like, and whether a route may use it: through points t
     ({"way": "forest ride", "linked": True}, "yes yes yes no yes"),  # the map breaks it off there
     ({"way": "forest ride", "linked": True, "walked": "2025-05-01"}, "yes yes yes yes yes"),
     ({"ford": 4, "fords": (10.0,)}, "yes no no no no"),  # a river with no bridge
+    ({"way": "forest ride", "fen": 6.0}, "yes no no no no"),  # through a fen with no road or path
+    ({"way": "forest ride", "fen": 5.0}, "yes yes yes yes yes"),  # it only touches one
+    ({"way": "ridge", "fen": 6.0}, "yes no no no no"),
+    ({"fen": 90.0}, "yes yes yes yes yes"),  # a path leads through it
+    ({"way": "own track", "fen": 90.0, "walked": "2025-05-01"}, "yes yes yes yes yes"),
+    ({"way": "gravel road", "fen": 90.0}, "yes yes yes yes no"),
+    ({"way": "forest ride", "wet": 1.0}, "yes yes yes yes yes"),  # over a raised bog
     ({"island": True}, "yes yes no no no"),
     ({"zones": 2}, "yes yes yes yes yes"),  # the user decides about closed zones
 ]
@@ -391,7 +398,7 @@ def test_which_ways_a_route_may_use():
     """Each kind of way alone, for each kind of route; and a way outside the park, one that leads up to a state road, and closed zones."""
     alone = [([(X + 500 * k, Y), (X + 500 * k, Y + 90)], facts) for k, (facts, _) in enumerate(WAYS)]
     here = _land([*alone, ([(X, Y + 5000), (X, Y + 5090)], {}), ([(X + 5000, Y + 90), (X + 5090, Y + 90)], {})])
-    here.outline = box(X - 50, Y - 50, X + 10000, Y + 500)
+    here.outline = box(X - 50, Y - 50, X + 500 * len(WAYS), Y + 500)
     kinds = ("any", {}), ("access", {}), ("search", {}), ("search", {"wild": False}), ("forest", {})
     may = lambda k, shut=0: ["yes" if routes.graph(here, shut, w, **more).use[k] else "no" for w, more in kinds]  # noqa: E731
     for k, (facts, allowed) in enumerate(WAYS):
@@ -593,6 +600,31 @@ def test_ways_through_points(monkeypatch, tmp_path):
         and round(r.line.length) == 3400
     )
     assert gaps == pytest.approx([30, 0], abs=1)
+
+
+def test_a_fen_on_the_way(monkeypatch, tmp_path):
+    """A route through chosen points goes round it, if that is not much farther, and through it only if there is no other way to a point. And
+    a clearing through a fen is no way in from the road."""
+    monkeypatch.setattr(routes, "DATA", tmp_path)
+    place = lambda x, y: park.Place(f"{x},{y}", "point", "point", X + x, Y + y)  # noqa: E731
+    way = lambda *points: [(X + x, Y + y) for x, y in points]  # noqa: E731
+    ride, fen = {"way": "forest ride"}, {"way": "forest ride", "fen": 30.0}
+    here = _land(
+        [
+            (way((0, 0), (200, 0)), ride),
+            (way((200, 0), (290, 0)), fen),
+            (way((290, 0), (500, 0)), ride),
+            (way((0, 0), (0, 200), (500, 200), (500, 0)), {}),
+            (way((500, 0), (590, 0)), fen),
+            (way((590, 0), (800, 0)), {}),
+            (way((200, -90), (200, 0)), {"way": "paved road"}),
+        ]
+    )
+    metres = lambda *points: round(routes.plot(here, [place(*p) for p in points])[0].line.length)  # noqa: E731
+    assert metres((0, 0), (500, 0)) == 900 and metres((0, 0), (800, 0)) == 1200
+    assert metres((0, 0), (200, 0)) == 200, "a clearing that leads up to it is as good as any"
+    gaps = dict(zip(map(tuple, np.round(here.network.nodes - (X, Y)).astype(int).tolist()), here.asphalt.tolist()))
+    assert gaps[200, 0] == 0 and gaps[100, 0] == 100 and gaps[290, 0] == np.inf
 
 
 # ------------------------------------------------------------------------------------- searches

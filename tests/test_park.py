@@ -18,7 +18,7 @@ from scipy.sparse.csgraph import dijkstra
 from scipy.spatial import cKDTree
 from shapely.geometry import LineString, Point
 
-from estonian_hiking_trails_mcp import checks, coords, output, places, routes, server, services, witness
+from estonian_hiking_trails_mcp import checks, coords, land, output, places, routes, server, services, witness
 from estonian_hiking_trails_mcp import park as parks
 from estonian_hiking_trails_mcp.park import WAY_NAMES
 
@@ -59,6 +59,7 @@ ASKED = {
         for place in ("59.58178,25.88363", "Vatku küla", "Joaveski", "Kotka", "Kolgaküla", "Vihasoo")
     },
     "near 59.5360,25.6845": {},
+    "near Hara soo": {},  # fens, and low ridges between them
     "parking Altja": {"low": 5},
     "parking any": {"low": 8, "high": 15, "count": 3, "max_marked": 0.4, "avoid_closed": True},
     "parking Käsmu": {"low": 7, "high": 12, "count": 3, "max_marked": 0.4, "avoid_closed": True, "day": OCTOBER},
@@ -273,6 +274,22 @@ def test_the_ridge_behind_kolgakula(park):
     assert max(f["along_ridges"] for f in facts) >= 0.35, "along the edge; on 2026-12-25 it was 0.39"
 
 
+def test_low_ridges_in_bogs(park):
+    """From the heights: they lie in bogs or beside one. Nearly as many km as on 2026-12-27, when it was 13."""
+    net, bogs = park.network, parks._read("wetlands")[0]
+    found = land.bog_ridges(*parks._ground(), bogs, land.ridges(*parks._ground()))
+    middle = shapely.line_interpolate_point(found, 0.5, normalized=True)
+    near = np.unique(shapely.STRtree(bogs).query(middle, predicate="dwithin", distance=100)[0])
+    assert shapely.length(found).sum() > 11_000 and len(near) == len(found)
+    rock = np.isin(net.way, [WAY_NAMES.index("ridge"), routes.FREE])
+    some = shapely.STRtree(net.lines[rock & net.good])
+    there = np.unique(some.query(middle, predicate="dwithin", distance=5)[0])
+    known = np.unique(net.index.query(middle, predicate="dwithin", distance=25)[0])
+    assert len(there) > 0.6 * len(found) and len(known) > 0.9 * len(found), (
+        "a way of their own, where none ran beside them"
+    )
+
+
 @pytest.fixture(scope="module")
 def ways_there():
     """From the raw data: every road and path, marked trail and way of OpenStreetMap, and where the owner has walked."""
@@ -280,6 +297,26 @@ def ways_there():
     osm = [w["geometry"] for w in ways if len(w.get("geometry", [])) > 1]
     osm = [LineString(np.c_[coords.x_y(*np.array([(p["lat"], p["lon"]) for p in some]).T)]) for some in osm]
     return shapely.STRtree(np.concatenate([parks._read("roads")[0], _trails(), np.array(osm, dtype=object)]))
+
+
+@pytest.mark.slow
+def test_through_fens_on_roads_and_paths_only(park, ways_there):
+    """From the raw data: where a loop leads through a fen or over wet ground some map has a road or path, or the owner has walked there."""
+    bogs, props = parks._read("wetlands")
+    fens = shapely.STRtree(bogs[[p["tyyp_tekst"] in ("Madalsoo", "Soovik") for p in props]])
+    walks = shapely.STRtree(park.walks.shapes if len(park.walks.shapes) else np.array([Point(0, 0)]))
+    for question, r in _every():
+        spots = shapely.line_interpolate_point(r.line, np.arange(1, r.line.length, 2))
+        wet = spots[np.unique(fens.query(spots, predicate="intersects")[0])]
+        for tree, metres in ((ways_there, 12), (walks, 40)):
+            wet = (
+                np.delete(wet, np.unique(tree.query(wet, predicate="dwithin", distance=metres)[0])) if len(wet) else wet
+            )
+        assert 2 * len(wet) <= 2 * parks.FEN, f"{question}: {r.id} leads {2 * len(wet)} m through a fen, at {wet[:3]}"
+        told = checks.check(park, r, None)["km_in_bogs"]
+        assert told == "none" or not [km for bog, km in told.items() if bog.startswith(checks.SOAKED) and km > 0.01], (
+            r.id
+        )
 
 
 @pytest.mark.slow
