@@ -402,6 +402,23 @@ def test_a_path_that_nearly_reaches_the_road_leads_on_to_it(draw):
     assert [gap for x, gap in gaps.items() if part[a[made.at(x, 800, "path")]] != road] == []
 
 
+def test_a_road_that_only_touches_the_edge_leaves_nothing(draw):
+    """The service sends all that is up to 1000 m from the park. Here the round corners of that area are made of straight sides, so a road
+    that comes less than a metre inside may lie beyond them. Until 2026-12-27 an empty line was left of it. All ways after it then
+    went by the number of the one before them, and a clearing that stops 6 m before the next one was not led on."""
+    land, middle = _land(), np.pi / 64  # of the first of the 16 sides of a corner
+    land["rides"].append((LineString([(606, 1100), (694, 1100)]), {}))
+    as_before = draw(land)
+    road = _road("Muu tee", "Pinnas", *((2000 + r * np.cos(middle), 1900 + r * np.sin(middle)) for r in (999.5, 1200)))
+    near, area = road[0].distance(land["outline"][0][0]), land["outline"][0][0].buffer(park.MARGIN)
+    assert near < park.MARGIN and not road[0].intersects(area)
+    land["roads"].append(road)
+    made = draw(land)
+    for x in (600, 700):
+        assert as_before.meets(x, 1100) == made.meets(x, 1100) == ["forest ride"] * 3
+    assert shapely.to_wkb(made.net.lines).tolist() == shapely.to_wkb(as_before.net.lines).tolist()
+
+
 def test_water_that_the_map_says_little_of(draw):
     """A stream of a width that is not known counts as broad; and a ditch that is crossed on the same piece of a way does not make a river
     a ditch."""
@@ -583,7 +600,7 @@ def test_another_network_needs_another_number(made):
 
 
 NUMBERS = {
-    "FORMAT": 34,
+    "FORMAT": 35,
     "path": 4930,
     "earth road": 2510,
     "own track": 733,

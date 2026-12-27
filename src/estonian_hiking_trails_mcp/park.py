@@ -37,7 +37,7 @@ from . import coords, land, services, tracks, witness
 HOME = Path(__file__).resolve().parents[2]
 DATA = Path(os.environ.get("ESTONIAN_HIKING_TRAILS_DATA") or HOME / "data")
 OWNER = HOME / "owner.json"  # what the owner knows better than the maps: {"earth": [{"line": [[lat, lon], ...]}]}
-FORMAT = 34  # raise it when the pickled classes below change, or what they work out: the park is then built again
+FORMAT = 35  # raise it when the pickled classes below change, or what they work out: the park is then built again
 
 PARK = "querySingle('eelis:kr_kaitseala','shape','sys_id=784')"  # an attribute called id would need quotes
 MARGIN = 1000  # metres around the park, so that a way along its border can be checked too
@@ -1043,7 +1043,7 @@ def _network(
     roads, props = _read("roads")
     inside = shapely.covered_by(roads, area)  # beyond the margin nothing can be checked: a road that leads there is cut
     parts, which = shapely.get_parts(shapely.intersection(roads[~inside], area), return_index=True)
-    lines = shapely.get_type_id(parts) == 1
+    lines = (shapely.get_type_id(parts) == 1) & ~shapely.is_empty(parts)  # an empty one puts the numbers out of step
     parts, which = parts[lines], np.flatnonzero(~inside)[which[lines]]
     ways, props = [*roads[inside], *parts], [props[i] for i in [*np.flatnonzero(inside), *which]]
     kinds = [_way(p) for p in props]
