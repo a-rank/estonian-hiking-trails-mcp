@@ -825,6 +825,27 @@ def test_river_banks():
     assert not [b for b in banks if b.distance(lines[4]) < 100], "a ditch is no river"
 
 
+def test_banks_that_lie_as_low_as_the_water():
+    """A stream from west to east, 1 m deep, but not everywhere: over 300 m its north bank lies as low as the water, over 20 m elsewhere too,
+    which is no hindrance, and 30 m between two swamps are dry, which is no use."""
+    grid = np.full((40, 200), 5.0)  # from (0, 400) to the south-east
+    grid[20, :] = 4.0  # the water, at y = 190 to 200
+    for a, b in ((500, 800), (1200, 1220), (1500, 1600), (1630, 1760)):
+        grid[:20, a // 10 : b // 10] = 4.1
+    bank = LineString([(0, 205), (2000, 205)])
+    dry, wet = land.dry_banks(np.array([bank], dtype=object), grid, 0, 400)
+    told = lambda some: [tuple(round(v, -1) for v in (s.coords[0][0], s.coords[-1][0])) for s in some]  # noqa: E731
+    assert told(dry) == [(0, 500), (790, 1500), (1750, 2000)] and told(wet) == [(500, 790), (1500, 1750)]
+    high, none = land.dry_banks(
+        np.array([bank], dtype=object), grid + np.where(np.arange(40) < 20, 2, 0)[:, None], 0, 400
+    )
+    assert told(high) == [(0, 2000)] and not len(none)
+    grid[:20], grid[20] = 5.0, 4.6  # 0.4 m above the water is enough
+    assert told(land.dry_banks(np.array([bank], dtype=object), grid, 0, 400)[0]) == [(0, 2000)]
+    none, low = land.dry_banks(np.array([bank], dtype=object), np.full((40, 200), 5.0), 0, 400)
+    assert not len(none) and told(low) == [(0, 2000)], "level land, where the water stands as high as the bank"
+
+
 def test_ditches_go_on_through_junctions():
     """A main ditch with a side ditch every 100 m, which cuts it into pieces. Three short ones that meet are no long one."""
     main = [_water("Kraav", "2-4 m", (x, 0.05 * x), (x + 100, 0.05 * x + 5)) for x in range(0, 600, 100)]

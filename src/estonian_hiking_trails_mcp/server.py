@@ -26,7 +26,7 @@ Plans new hiking routes in Lahemaa National Park, Estonia, on a local copy of th
 
 The owner's rules:
 1. Paths and earth roads first, then forest clearings ("forest ride", siht) and ridges: at least half of a route. The rest is \
-on beaches, the sea shore, river and ditch banks, and short links ("no path"). Past houses only on a road or path, never \
+on beaches, the sea shore, dry river banks, ditch banks, and short links ("no path"). Past houses only on a road or path, never \
 behind them. Asphalt or gravel only for that, 300 m at most. No fields. Fens (madalsoo, soovik) only on a road or path; raised \
 bogs (raba) are fine.
 2. A loop never crosses its own path, a major asphalt road (numbered state road) or a river with no bridge, is no \
@@ -46,7 +46,7 @@ Always tell the user where the route starts, that it is from maps and not tried 
 
 Rules the tools can't check: private land may be walked unless it is fenced or marked, but not through yards. Camping and \
 fires only at prepared, marked places. A group over 10 needs the consent of Keskkonnaamet in a special management zone \
-(sihtkaitsevöönd). There are no bus times here."""
+(sihtkaitsevöönd). No bus times here."""
 
 mcp = MCPServer("estonian-hiking-trails-mcp", instructions=INSTRUCTIONS, log_level="WARNING")
 

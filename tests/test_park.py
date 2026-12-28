@@ -167,7 +167,7 @@ def hard_in_osm():
 
 def test_land_that_one_can_follow(park):
     """Where no way is mapped: from the raw data, sand beside a beach, a clear shore line without sand, a ditch beside a bank,
-    a power line over its strip. And nearly as many km of each as on 2026-12-25: with less, every rule still holds, but the owner
+    a power line over its strip. And nearly as many km of each as on 2026-12-28: with less, every rule still holds, but the owner
     is offered less."""
     net, (streams, props) = park.network, parks._read("streams")
     dug = streams[[p["tyyp_tekst"] in ("Kraav", "Peakraav") and p["laius_tekst"][0] in "246" for p in props]]
@@ -180,7 +180,7 @@ def test_land_that_one_can_follow(park):
         "shore": (shore[[p["tyyp_tekst"] == "Selge" for p in kinds]], 5, 85),
         "ditch bank": (dug, 9, 320),
         "power line": (parks._read("power")[0], 1, 110),
-        "river bank": (np.concatenate([flowing, parks._read("rivers")[0]]), 45, 265),
+        "river bank": (np.concatenate([flowing, parks._read("rivers")[0]]), 45, 235),  # without the swampy ones
     }
     for kind, (shapes, metres, km) in beside.items():
         e = np.flatnonzero((net.way == WAY_NAMES.index(kind)) & (net.length > 20))
@@ -211,6 +211,22 @@ def test_ridges_stand_above_the_land_beside_them(park):
     assert np.mean(np.max(rise, axis=0) > 1) < 0.02
     bank = net.way == WAY_NAMES.index("river bank")
     assert net.length[bank & net.good].sum() > 200_000 and net.grade[bank & net.good].max() <= parks.SIDE
+
+
+def test_river_banks_stand_above_the_water(park):
+    """Those that are ways do, and most of the banks do: six of seven. Where one lies as low as the water, no straight link runs along it
+    either."""
+    net, ground = park.network, parks._ground()
+    banks = net.lines[(net.way == WAY_NAMES.index("river bank")) & (net.length > 45)]
+    high = np.array([np.median(land.over_the_water(line, 10, *ground)) for line in banks])
+    assert len(banks) > 1500 and (high >= land.SWAMP).mean() > 0.99
+    waters = parks._read("streams")
+    whole = land.river_banks(parks._read("rivers")[0], *waters)
+    _, swamps = land.dry_banks(whole, *ground)
+    assert 0.1 < shapely.length(swamps).sum() / shapely.length(whole).sum() < 0.2
+    links = net.lines[net.way == WAY_NAMES.index("no path")]
+    along = parks._inside(links, shapely.STRtree(links), shapely.buffer(swamps, 6, cap_style="flat"))
+    assert along.max() < parks.ACROSS + 5
 
 
 def test_short_cuts_keep_off_water_and_yards(park):

@@ -37,7 +37,7 @@ from . import coords, land, services, tracks, witness
 HOME = Path(__file__).resolve().parents[2]
 DATA = Path(os.environ.get("ESTONIAN_HIKING_TRAILS_DATA") or HOME / "data")
 OWNER = HOME / "owner.json"  # what the owner knows better than the maps: {"earth": [{"line": [[lat, lon], ...]}]}
-FORMAT = 37  # raise it when the pickled classes below change, or what they work out: the park is then built again
+FORMAT = 38  # raise it when the pickled classes below change, or what they work out: the park is then built again
 
 PARK = "querySingle('eelis:kr_kaitseala','shape','sys_id=784')"  # an attribute called id would need quotes
 MARGIN = 1000  # metres around the park, so that a way along its border can be checked too
@@ -139,6 +139,7 @@ OFF_YARDS = 75
 CLOSE = 20  # metres that what only the owner has walked keeps off yards
 FEN = 5  # metres of a fen that a way with no road or path may touch: the map is no more exact than that
 IN_FEN = 10.0  # metres that each metre through one costs more, if somebody wants a route that leads there
+ACROSS = 25  # metres of a swampy river bank that a straight link may lead over: across it, but not along it
 LEAD_ON = 150  # metres from the end of a ridge, a bank or a strip to the next way, up to which one goes on to it
 SHORT_CUT = 300  # metres: the longest stretch with no path
 
@@ -1146,12 +1147,15 @@ def _network(
     high = np.array([float(p.get("nimipinge") or 0) >= 6 for p in power[1]])
     spans = np.array([q for line in shapely.get_parts(power[0][high]) for q in _pieces(line)], dtype=object)
     no_path = np.concatenate([shut, deep])
+    banks, swamps = land.dry_banks(land.river_banks(_read("rivers")[0], *waters), *ground)
+    swamps = shapely.buffer(swamps, 8, cap_style="flat")  # from the water on, and as far again behind the line
+    over_swamps = lambda some: _inside(some, STRtree(some), swamps) > ACROSS  # noqa: E731
     for kind, extra, off, beside in (
         ("beach", land.beaches(shore, sands), water, 10),
         ("shore", land.beaches(clear, sands, sandy=False), water, 10),
         ("ditch bank", land.ditch_banks(*waters), no_path, 10),
         ("power line", land.strips(spans, woods.share(spans)), no_path, 10),
-        ("river bank", land.river_banks(_read("rivers")[0], *waters), no_path, 15),
+        ("river bank", banks, no_path, 15),
         *(("ridge", some, no_path, 20) for some in crests),
     ):
         _add_ways(land.without(extra, area, off), ways, cuts, beside, None if off is water else keep_off)
@@ -1165,7 +1169,7 @@ def _network(
     wide = np.array([width >= 2 for _, width in streams.values])
     # What ends at a fen may lead on from there, so the fens are a bit smaller here.
     barriers = STRtree(np.concatenate([streams.shapes[wide], _read("rivers")[0], shut, shapely.buffer(deep, -0.5)]))
-    level = lambda some: slopes(some) <= STEEP  # noqa: E731
+    level = lambda some: (slopes(some) <= STEEP) & ~over_swamps(some)  # noqa: E731
     # Ridges, banks and the like end in the forest, often a little before the next way.
     follows, soft = (
         np.array([some[WAY_NAMES.index(kind)] for kind in kinds]) for some in (np.isin(WAY_NAMES, WILD), SOFT)
@@ -1183,6 +1187,7 @@ def _network(
     if kept:
         kept = shapely.from_geojson(kept)
         kept = np.delete(kept, barriers.query(kept, predicate="intersects")[0])
+        kept = kept[~over_swamps(kept)]
         _add_ways(kept, ways, cuts, beside=2, shut=barriers)
         kinds += ["no path"] * (len(ways) - len(kinds))
 

@@ -82,6 +82,8 @@ def _land() -> dict[str, list]:
             _road(*path, (1000, -490), (1300, -490)),  # 70 m from the one before, and 35 m higher
             _road(*path, (2200, 900), (2500, 900)),  # through a fen
             _road(*path, (2200, 830), (2300, 830)),  # near where the strip under a power line ends at that fen
+            _road(*path, (2500, 0), (2700, 0)),  # 100 m before the dry end of a river bank
+            _road(*path, (2500, 520), (2700, 520)),  # and 120 m behind the place where it gets swampy
         ],
         "rides": [
             (LineString([(400, 520), (400, 880)]), {}),  # ends 20 m before a road on both sides
@@ -125,6 +127,7 @@ def _land() -> dict[str, list]:
             _water("Oja", "1-2 m", (540, 820), (540, 980)),
             _water("Jõgi", "4-6 m", (1700, 700), (1700, 1300)),
             _water("Kraav", "4-6 m", (1470, 275), (1700, 275)),
+            _water("Oja", "1-2 m", (2595, 100), (2595, 700)),
             _water("Jõgi", "Telg", (-390, 600), (-390, 900)),  # the middle of a river that is drawn as an area
         ],
         "rivers": [(box(-400, 600, -380, 900), {"nimetus": "Lai jõgi"})],
@@ -221,6 +224,9 @@ def _write(folder, layers):
     ground += 0.5 * np.clip(-400 - y, 0, 100) + 5 / (1 + np.exp((y + 750) / 10))
     for row, west, east in ((1385, 2250, 2650), (-205, 200, 600)):  # two low ones, in the raised bog and in the forest
         ground += 0.8 * np.exp(-(((y - row) / 20) ** 2)) * ((x > west) & (x < east))
+    # The rivers lie 1 m deep, but the northern half of a stream no lower than its banks.
+    for middle, wide, south, end in ((1700, 8, 690, 1310), (-390, 12, 590, 910), (2595, 4, 90, 400)):
+        ground -= (np.abs(x - middle) < wide) & (y > south) & (y < end)
     np.savez_compressed(
         folder / "layers" / "heights.npz", grid=np.round(10 * ground).astype(np.int16), west=X - 1000, north=Y + 2900
     )
@@ -501,6 +507,14 @@ def test_land_without_a_path_is_there(made):
     assert made.km("no path", 1001, 1540, 1100, 1560) == pytest.approx(99, abs=2), "a link that the owner keeps"
 
 
+def test_a_swampy_bank_is_no_way(made):
+    """It ends where it lies no higher than the water, and no straight link leads on along the swamp to the next path. One leads on from its
+    dry end."""
+    banks = [made.km("river bank", 2550, a, 2650, b) for a, b in ((90, 400), (420, 710))]
+    assert banks == [pytest.approx(300, abs=25), 0]
+    assert made.km("no path", 2550, 2, 2650, 98) > 80 and made.km("no path", 2594, 405, 2612, 518) <= park.ACROSS
+
+
 def test_through_a_fen_only_on_a_road_or_path(made):
     """And over a raised bog on whatever is there. A clearing may touch a fen, and what ends at one leads on from there."""
     net, fen = made.net, shapely.transform(box(2300, 850, 2345, 1050), lambda c: c + (X, Y))
@@ -640,8 +654,8 @@ def test_another_network_needs_another_number(made):
 
 
 NUMBERS = {
-    "FORMAT": 37,
-    "path": 5330,
+    "FORMAT": 38,
+    "path": 5730,
     "earth road": 2510,
     "own track": 733,
     "forest ride": 3880,
@@ -654,14 +668,14 @@ NUMBERS = {
     "beach": 415,
     "shore": 1085,
     "ditch bank": 400,
-    "river bank": 1857,
+    "river bank": 2177,
     "ridge": 4194,
     "power line": 785,
-    "no path": 7726,
-    "way": 303753,
-    "open": 35116,
+    "no path": 8163,
+    "way": 314902,
+    "open": 36273,
     "behind": 300,
-    "needed": 2769,
+    "needed": 2869,
     "yard": 11952,
     "numbered": 6300,
     "zones": 363,
@@ -671,39 +685,39 @@ NUMBERS = {
     "fen": 9802,
     "bare": 461,
     "field": 335,
-    "forest": 34605,
-    "ford": 5348,
+    "forest": 35762,
+    "ford": 5448,
     "known": 1865,
     "hard": 195,
     "gap": 1752,
     "alone": 310,
-    "official": 13610,
+    "official": 14010,
     "linked": 170,
     "graded": 160,
-    "grade": 140,
+    "grade": 260,
     "broken": 130,
     "walked": 833,
     "own": 733,
     "high": 4394,
     "island": 610,
-    "length": 3139806,
+    "length": 3238844,
     "gravelled": 195,
     "surfaced": 6695,
-    "good": 28040,
+    "good": 29197,
     "soaked": 100,
-    "sure": 23016,
+    "sure": 23773,
     "loud": 6303,
-    "cost": 19225093,
+    "cost": 19437389,
     "parcels": 3,
     "yards": 6,
     "wetlands": 6,
-    "streams": 6,
+    "streams": 7,
     "crossings": 3,
     "barriers": 1,
     "water": 3,
     "fields": 1,
     "walks": 2,
-    "nodes": 398,
+    "nodes": 412,
     "fords": 4,
     "sights": 9,
 }

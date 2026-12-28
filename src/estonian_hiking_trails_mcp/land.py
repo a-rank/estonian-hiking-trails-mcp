@@ -23,6 +23,10 @@ from .loops import trail
 
 NARROW = ("1-2 m", "2-4 m")  # streams that one gets over without a bridge
 CELL = 10  # metres between the heights
+# Metres above the water, by heights every 10 m: a river bank that lies lower is too wet to walk for much of the year. This is what 0.3 m
+# on the ground comes to: with heights every metre, as many km turn out to be higher than that as are missed. Of the low banks on wet soil
+# it finds 93 %.
+SWAMP = 0.25
 RING = 500  # a link that closes a smaller ring than this, in metres, leads nowhere new
 
 
@@ -108,6 +112,44 @@ def river_banks(areas: np.ndarray, streams: np.ndarray, props: list[dict], short
         if sides:
             out.append(min(sides, key=lambda s: (len(index.query(s, predicate="intersects")), s.length)))
     return shapely.simplify(np.array(out, dtype=object), 2)
+
+
+def over_the_water(line: LineString, step: float, heights: np.ndarray, west: float, north: float) -> np.ndarray:
+    """How many metres the land at a river bank stands above the water, every `step` metres: the upper quarter of the ground within 15 m
+    against the lowest within 20 m. Heights every 10 m say little of one place, so the middle one of five in a row counts: what lies low
+    for no more than 20 m does not show."""
+    n = max(round(line.length / step), 1)
+    spots = shapely.get_coordinates(shapely.line_interpolate_point(line, (np.arange(n) + 0.5) / n, normalized=True))
+
+    def ground(within):
+        some = [(a, b) for a in range(-20, 21, 5) for b in range(-20, 21, 5) if a * a + b * b <= within * within]
+        x, y = np.moveaxis(spots[:, None] + np.array(some), 2, 0)
+        row = np.clip((north - y) // CELL, 0, heights.shape[0] - 1).astype(int)
+        return heights[row, np.clip((x - west) // CELL, 0, heights.shape[1] - 1).astype(int)]
+
+    high = np.quantile(ground(15), 0.75, axis=1) - ground(20).min(axis=1)
+    return ndimage.median_filter(high, 5, mode="nearest")
+
+
+def dry_banks(
+    banks: np.ndarray, heights: np.ndarray, west: float, north: float, shortest: float = 50
+) -> tuple[np.ndarray, np.ndarray]:
+    """River banks where they stand at least `SWAMP` above the water, and the swampy parts apart. A dry one of under `shortest` metres
+    beside a swampy one is no use."""
+
+    def parts(low):
+        cuts = np.r_[0, np.flatnonzero(np.diff(low)) + 1, len(low)]
+        return [(int(a), int(b)) for a, b in zip(cuts, cuts[1:])]
+
+    dry, wet = [], []
+    for bank in banks:
+        low = over_the_water(bank, CELL, heights, west, north) < SWAMP
+        n = len(low)
+        for a, b in parts(low):
+            low[a:b] |= b - a < n and (b - a) * bank.length / n < shortest
+        for a, b in parts(low):
+            (wet if low[a] else dry).append(substring(bank, a / n, b / n, normalized=True))
+    return np.array(dry, dtype=object), np.array(wet, dtype=object)
 
 
 def _crests(surface: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
