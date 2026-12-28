@@ -29,24 +29,24 @@ The owner's rules:
 on beaches, the sea shore, river and ditch banks, and short links ("no path"). Past houses only on a road or path, never \
 behind them. Asphalt or gravel only for that, 300 m at most. No fields. Fens (madalsoo, soovik) only on a road or path; raised \
 bogs (raba) are fine.
-2. A loop never crosses its own path or a major asphalt road (numbered state road), is no rectangle, and makes no detours. \
-Gravel roads may be crossed. Under 5 km is short.
+2. A loop never crosses its own path, a major asphalt road (numbered state road) or a river with no bridge, is no \
+rectangle, and makes no detours. Gravel roads may be crossed. Under 5 km is short.
 3. Closed zones are not left out: the user decides. Always name them, with the season and the km.
 4. Parking only matters if the user asks for it: then the car stands on an asphalt or gravel road.
 search_routes keeps to them; after plot_route see ground, km_off_forest_ways, crosses_itself, major_asphalt_roads_crossed.
 
-Steps: search_routes finds new routes in a part of the park (`area`) or near a place (`near`). plot_route goes through \
+Steps: search_routes finds new routes in a part of the park (`area`) or `near` a place. plot_route goes through \
 points you choose; draw_map of a place shows the land for that. Then check_route, and draw_map to look at the \
 route. With `km`, draw_map shows close-ups of the spots in look_at_on_site: in "relief" a real path is a thin line, in \
 "trees" an open clearing is a white or green one. export_gpx makes the file for a phone.
 
 km_unconfirmed: on ways that only one map shows, and no gap in the trees. Over half of these may be gone: tell the user where.
 
-Always tell the user where the route starts, that it comes from maps and is not tried out, and what to look at on site.
+Always tell the user where the route starts, that it is from maps and not tried out, and what to look at on site.
 
 Rules the tools can't check: private land may be walked unless it is fenced or marked, but not through yards. Camping and \
 fires only at prepared, marked places. A group over 10 needs the consent of Keskkonnaamet in a special management zone \
-(sihtkaitsevöönd). Bus times are not in this data."""
+(sihtkaitsevöönd). There are no bus times here."""
 
 mcp = MCPServer("estonian-hiking-trails-mcp", instructions=INSTRUCTIONS, log_level="WARNING")
 
@@ -223,8 +223,8 @@ def search_routes(
     ] = 0,
     count: Annotated[int, Field(ge=1, le=8)] = 4,
 ) -> dict:
-    """Find new hiking loops of a wanted length that never cross their own path or a major asphalt road: mostly on paths,
-    earth forest roads, forest clearings and ridges, past sights, off the marked trails, round, without detours, and not in the
+    """Find new hiking loops of a wanted length that never cross their own path, a major asphalt road or a river with no bridge: mostly on
+    paths, earth forest roads, forest clearings and ridges, past sights, off the marked trails, round, without detours, and not in the
     shape of a rectangle. For each piece of such a loop the other ways there were compared, and none makes it better by the rules.
     Call this when the user wants a route and has not named the points on the way. The answer has the best routes, which
     overlap by less than half and come from several places if they can, the closed zones on them, and why others were

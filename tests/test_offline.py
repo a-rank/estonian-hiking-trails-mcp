@@ -1491,6 +1491,11 @@ def test_the_way_there_goes_through_the_same_check(monkeypatch):
     here.walks = park.Shapes(np.array([], dtype=object), [])
     here.woods = SimpleNamespace(share=lambda lines: np.ones(len(lines)))
     here.covered, here.date, here.complete = at(-5000, -5000, 5000, 5000), "2026-12-22", True
+    here.beyond_a_river = lambda a, b: False
+    net.nodes, here.from_road = (
+        np.array([(x + 900.0, y)]),
+        (np.array([np.inf]), np.array([-1])),
+    )  # no way leads there from a road
     way = {"place": "bus stop Koht", "metres": 1000, "off_forest_ways": 0, "points": [(x - 1000, y), (x, y)]}
     loop = LineString([(x, y), (x + 900, y)])
     full = checks.check(here, routes.Route("x", "x", ["x"], loop, way), dt.date(2027, 5, 1))

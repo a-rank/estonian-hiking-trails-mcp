@@ -296,7 +296,8 @@ def closed_zones(park: Park, day: dt.date | None) -> int:
 def graph(park: Park, shut: int | None, kind: str, area: coords.Bounds | None = None, wild: bool = True) -> Graph:
     """The ways that a route may use. `shut` has the ban zones to keep out of; usually none, because the user decides
     about them. With an area only the ways entirely in it. Unless `wild`, only ways that a map has or the owner walked. Never
-    over a field where the official map has no way, nor along a clearing behind a house; and through a fen only on a road or path.
+    over a river without a bridge, nor over a field where the official map has no way, nor along a clearing behind a house; and through
+    a fen only on a road or path.
 
     "any": all of them, also through a fen, for a route through given points. "search", for loops: forest ways and land that one can follow, roads and
     paths of the official map past houses and over open land, and asphalt and gravel that no state road is, at their price. "forest":
@@ -311,11 +312,11 @@ def graph(park: Park, shut: int | None, kind: str, area: coords.Bounds | None = 
             for old in [k for k in graphs if k[2]] or list(graphs)[:-3]:
                 del graphs[old]
             net = park.network
-            use = ~net.behind & net.off_fields & (net.zones & closed == 0)
+            use = ~net.behind & net.off_fields & (net.zones & closed == 0) & (net.ford < WADE)
             if kind == "access" or not wild:
                 use &= ~LAND[net.way]
-            if kind != "any":  # a river with no bridge ends every try, and so does a fen with no road or path
-                use &= (net.ford < WADE) & ~net.soaked
+            if kind != "any":  # a fen with no road or path ends every try
+                use &= ~net.soaked
             if not wild:  # where the map breaks a clearing off, only the land goes on
                 use &= ~net.linked | (net.walked != "")
             if kind == "forest":
@@ -465,7 +466,7 @@ def _blocked_at(park: Park, p: Place, shut: int | None) -> str:
         return "Closed zones near it: " + "; ".join(f"{z.name}, {z.season}" for z in zones) + "."
     if here.distance(park.outline) > 1000:
         return "The point is outside Lahemaa."
-    return "Use find_place or draw_map to pick a point on a road or path."
+    return "Use find_place or draw_map to pick a point on a road or path that no river cuts off: a route crosses one only by a bridge."
 
 
 # ------------------------------------------------------------------------------------------------ search
@@ -834,10 +835,13 @@ def _by_car(park: Park, shut, rings: list[np.ndarray], place: Place | None, wild
 
 def begun(park: Park, nodes: list[int], spot: tuple[float, float] | None = None) -> list[int]:
     """The same loop, begun where people get to it: near a spot, if one is wanted and the loop comes within 300 m of it, else where a
-    way of up to 300 m leads to an asphalt road, or else where it is nearest to a road that a car can reach."""
+    way of up to 300 m leads to an asphalt road, or else where the way on foot is shortest from a road that a car can reach. If no way
+    leads to the loop, it begins beside the nearest road."""
     way, xy = park.asphalt[nodes[:-1]], park.network.nodes[nodes[:-1]]
     if spot and (gap := np.hypot(*(xy - spot).T)).min() <= NEAR_SPOT:
         way = gap
+    if not np.isfinite(way).any():
+        way = park.from_road[0][nodes[:-1]]
     k = int(np.argmin(way if np.isfinite(way).any() else park.roadside.query(xy)[0]))
     return nodes[k:-1] + nodes[: k + 1]
 

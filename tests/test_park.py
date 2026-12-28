@@ -414,8 +414,8 @@ def test_loops_offered_together_share_less_than_half():
 
 
 def test_what_a_walk_shows(park):
-    """From the raw tracks: a way counts as walked where a walk follows it, and a river as crossed only where one crosses it.
-    Else a walk on the bank would hide that there is no bridge."""
+    """From the raw tracks: a way counts as walked where a walk follows it. But a walk over a river opens no way there: the water may
+    have been low on that day."""
     if not len(park.walks.shapes):
         pytest.skip("no tracks of the owner here")
     net, walks = park.network, park.walks.shapes
@@ -424,18 +424,11 @@ def test_what_a_walk_shows(park):
     assert len(np.unique(beside)) > 0.97 * len(lines)
     assert (net.walked[net.own & (net.length > 1)] != "").mean() > 0.98, "what only a walk shows has its day"
     rivers = shapely.STRtree(park.streams.shapes[[kind == "river" for kind, _ in park.streams.values]])
-    free = np.flatnonzero((net.walked != "") & net.good & (net.marked < 0.5) & (net.ford < 4))
+    free = np.flatnonzero(parks.SOFT[net.way] & (net.ford < parks.WADE))
     i, j = rivers.query(net.lines[free], predicate="intersects")
     spots = shapely.point_on_surface(shapely.intersection(net.lines[free[i]], rivers.geometries[j]))
     bridge = np.isin(np.arange(len(spots)), park.crossings.index.query(spots, predicate="dwithin", distance=12)[0])
-    crossed = shapely.STRtree(
-        [
-            p
-            for w in walks
-            for p in shapely.get_parts(shapely.intersection(w, rivers.geometries[rivers.query(w, "intersects")]))
-        ]
-    )
-    assert not len(np.setdiff1d(np.flatnonzero(~bridge), crossed.query(spots, predicate="dwithin", distance=26)[0]))
+    assert len(spots) > 20 and bridge.all(), "every way over a river that a route may take has a bridge on a map"
     whole = max(walks, key=shapely.length)
     facts = checks.check(park, routes.Route("x", "x", ["x"], whole), None)
     assert facts["walked_before"] > 0.97, "one's own walk is walked before, all of it"
@@ -851,19 +844,24 @@ def test_crossed_roads_are_told(park, other_ground):
 
 @pytest.mark.slow
 def test_loops_without_a_car(park):
-    """Parking is no condition unless the user asks for it: the route then begins where it comes nearest to a road."""
-    nodes, roads = shapely.points(park.network.nodes), shapely.points(park.network.nodes[park.drive])
+    """Parking is no condition unless the user asks for it: the route then begins where the way from a road is shortest, on foot and
+    over no river without a bridge."""
+    nodes = shapely.points(park.network.nodes)
     for question, r in _every("between", "near"):
         facts = checks.check(park, r, None)
         assert r.car is None and r.access is None and "parking" not in facts
-        assert " m from a " in facts["start_place"] or facts["start_place"].startswith("at bus stop")
+        assert re.search(r"\d m (on foot )?from a ", facts["start_place"]) or facts["start_place"].startswith(
+            "at bus stop"
+        )
         on = np.flatnonzero(shapely.dwithin(nodes, r.line, 0.3))
         first = on[np.argmin(shapely.distance(nodes[on], Point(r.line.coords[0])))]
         if np.isfinite(way := park.asphalt[on]).any():
             assert park.asphalt[first] <= way.min() + 1, "it begins where it comes nearest to an asphalt road"
         else:
-            gap = shapely.STRtree(roads).query_nearest(nodes[[first, *on]], return_distance=True, all_matches=False)[1]
-            assert gap[0] <= gap.min() + 1, "it begins at the junction that is nearest to a road"
+            way = park.from_road[0][on]
+            assert np.isfinite(way).any() and park.from_road[0][first] <= way.min() + 1, (
+                "it begins where the way from a road is shortest"
+            )
         assert not routes.pinched(r.line), "nor one junction twice"
     area = places.part(park, "between Kotka and Nõmmeveski")
     a, b = (places.locate(park, w) for w in ("Kotka", "Nõmmeveski"))

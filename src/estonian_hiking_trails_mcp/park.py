@@ -37,7 +37,7 @@ from . import coords, land, services, tracks, witness
 HOME = Path(__file__).resolve().parents[2]
 DATA = Path(os.environ.get("ESTONIAN_HIKING_TRAILS_DATA") or HOME / "data")
 OWNER = HOME / "owner.json"  # what the owner knows better than the maps: {"earth": [{"line": [[lat, lon], ...]}]}
-FORMAT = 36  # raise it when the pickled classes below change, or what they work out: the park is then built again
+FORMAT = 37  # raise it when the pickled classes below change, or what they work out: the park is then built again
 
 PARK = "querySingle('eelis:kr_kaitseala','shape','sys_id=784')"  # an attribute called id would need quotes
 MARGIN = 1000  # metres around the park, so that a way along its border can be checked too
@@ -130,8 +130,8 @@ LOUD = 300  # metres from a main road within which one hears it
 STEEP = 0.35  # metres up or down for each metre along, over 20 m
 HIGH = 0.3  # how much less a way costs that runs along a ridge
 SIDE = 0.5  # the same across a river bank: a steeper one is hard to walk along
-# From this width on a ditch or stream with no bridge on any map stops a route, and so does every river. Over a
-# narrower one there is often a way that no map has.
+# From this width on water with no bridge on any map stops every route, and so does every river: in spring and after rain it
+# can be too deep to wade. Over a narrower one there is often a way that no map has.
 WADE = 4
 # Nearer to a yard than this, a route keeps to the roads and paths that are there. It passes in front
 # of a house, not around its backyard. With 50 m some loops still did that.
@@ -415,7 +415,7 @@ class Network:
         self.cost *= np.where(self.gravelled, WAYS["gravel road"], np.where(SOFT[self.way] & ~self.good, OPEN_LAND, 1))
         self.cost *= np.where(self.good & (self.way != WAY_NAMES.index("ridge")), 1 - HIGH * self.high, 1)
         self.cost += IN_YARD * np.where(self.numbered, 0.1, 1) * self.yard + IN_FEN * self.soaked * self.fen
-        self.cost += np.select([self.ford >= WADE, self.ford >= 2, self.ford > 0], [2000.0, 300.0, 100.0], 0.0)
+        self.cost += np.select([self.ford >= 2, self.ford > 0], [300.0, 100.0], 0.0)
         self.cost += np.select([self.grade > 0.5, self.grade > STEEP], [1000.0, 300.0], 0.0)
 
 
@@ -472,15 +472,35 @@ class Park:
         """The points of the roads that a car can reach."""
         return cKDTree(self.network.nodes[self.drive])
 
-    @functools.cached_property
-    def asphalt(self) -> np.ndarray:
-        """For each node how many metres it is by mapped ways from the nearest asphalt road, if that is under 300 m; else inf."""
+    def _on_foot(self, some: np.ndarray, limit: float = np.inf) -> tuple[np.ndarray, np.ndarray]:
+        """For each node how many metres it is by mapped ways from the nearest of some nodes, over no river without a bridge, and which
+        of them that is; inf where no such way leads there."""
         net, n = self.network, len(self.network.nodes)
         use = ~net.behind & ~np.isin(net.way, [WAY_NAMES.index(w) for w in WILD]) & (net.ford < WADE) & ~net.soaked
         (a, b), metres = net.ends[use].T, net.length[use]
         ways = csr_matrix((np.r_[metres, metres], (np.r_[a, b], np.r_[b, a])), shape=(n, n))
-        roads = net.ends[np.isin(net.way, [WAY_NAMES.index(w) for w in ("paved road", "public road", "main road")])]
-        return dijkstra(ways, indices=np.unique(roads), limit=300, min_only=True)
+        far, _, nearest = dijkstra(ways, indices=np.unique(some), limit=limit, min_only=True, return_predecessors=True)
+        return far, nearest
+
+    @functools.cached_property
+    def asphalt(self) -> np.ndarray:
+        """For each node how far it is on foot from the nearest asphalt road, if that is under 300 m; else inf."""
+        roads = np.isin(self.network.way, [WAY_NAMES.index(w) for w in ("paved road", "public road", "main road")])
+        return self._on_foot(self.network.ends[roads], 300)[0]
+
+    @functools.cached_property
+    def from_road(self) -> tuple[np.ndarray, np.ndarray]:
+        """For each node how far it is on foot from the nearest road that a car can reach, and the node where one leaves that road."""
+        return self._on_foot(np.flatnonzero(self.drive))
+
+    @functools.cached_property
+    def rivers(self) -> STRtree:
+        """The water that nobody gets over without a bridge."""
+        return STRtree(self.streams.shapes[[not fordable(*v) for v in self.streams.values]])
+
+    def beyond_a_river(self, a, b) -> bool:
+        """Whether such water lies on the straight line between two points."""
+        return len(self.rivers.query(LineString([a, b]), predicate="intersects")) > 0
 
     @functools.cached_property
     def drive(self) -> np.ndarray:
@@ -1099,7 +1119,7 @@ def _network(
     fields = _fields().shapes
     shut = np.concatenate([water, shapely.buffer(yards, OFF_YARDS), fields])
     keep_off = STRtree(np.concatenate([shapely.buffer(yards, OFF_YARDS - 0.5), fields, deep]))
-    broad = [kind == "river" or width >= WADE for kind, width in streams.values]
+    broad = [not fordable(*v) for v in streams.values]
     never = [shapely.buffer(yards, CLOSE), fields, deep, water]
     never += [_read("rivers")[0], shapely.buffer(streams.shapes[broad], 1)]
     never = STRtree(np.concatenate(never))
@@ -1247,17 +1267,14 @@ def _network(
     wild = np.isin(way, [WAY_NAMES.index(w) for w in WILD])
     # Drawn with no eye for water.
     guess = wild | np.isin(way, [WAY_NAMES.index(w) for w in ("own track", "forest ride")])
-    # Where a marked trail crosses, one gets over, by a bridge that no map has or without one: on the way that it runs on, not on land
-    # beside it. So does the owner where they have walked.
+    # Where a marked trail crosses a small ditch one gets over, by a bridge that no map has or without one: on the way that it runs on, not
+    # on land beside it.
     trail = _got_over(trails, streams, spots, s) & (~guess | ~wild & (marked >= 0.5))[e]
-    crossed = _got_over(walks.shapes, streams, spots, s) | trail
     fords: list[tuple[float, ...]] = [()] * m
     for at in np.flatnonzero(~dry):
         kind, width = streams.values[s[at]]
         width = 8 if kind == "river" else width
-        if width >= WADE and crossed[at]:
-            width = 2  # so it counts like a ditch; the check still says that no map has a bridge
-        elif width < 2 and trail[at]:
+        if width < 2 and trail[at]:
             continue
         ford[e[at]] = max(ford[e[at]], width)
         if width >= 2:
@@ -1409,6 +1426,11 @@ def _fields() -> Shapes:
     shapes = shapely.buffer(_read("fields")[0], -3)
     shapes = shapes[~shapely.is_empty(shapes)]
     return Shapes(shapes, [""] * len(shapes))
+
+
+def fordable(kind: str, width: float) -> bool:
+    """Whether one gets over some water without a bridge, also when it is high."""
+    return kind != "river" and width < WADE
 
 
 def leads_over(crossings: np.ndarray, water: STRtree) -> np.ndarray:

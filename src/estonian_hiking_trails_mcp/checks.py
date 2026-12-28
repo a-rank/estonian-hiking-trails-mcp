@@ -552,22 +552,35 @@ def _arrive(park: Park, spot: tuple[float, float], way: dict | None, car: bool =
     """How one gets to an end of the route, so that an agent need not look it up."""
     if car and not way:
         return "right at the car"
-    gap, kind, name = min(
-        (np.hypot(p.x - spot[0], p.y - spot[1]), p.kind, p.name)
-        for p in park.places
-        if p.kind == "bus stop" or p.kind == "car park" and car
-    )
-    if gap <= 100 and not car:
-        return f"at {kind} {name}".replace("car park car park", "a car park")
+    net, here = park.network, Point(spot)
+    stops = [p for p in park.places if p.kind == "bus stop" or p.kind == "car park" and car]
+    stop = min(stops, key=lambda p: (np.hypot(p.x - spot[0], p.y - spot[1]), p.kind, p.name))
+    gap = np.hypot(stop.x - spot[0], stop.y - spot[1])
+    if gap <= 100 and not car and not park.beyond_a_river(spot, (stop.x, stop.y)):
+        return f"at {stop.kind} {stop.name}".replace("car park car park", "a car park")
     if way:
         return (
             f"{way['metres']} m on foot from {way['place']}".replace("car park car park", "a car park")
             + (f", {way['off_forest_ways']} m of it on other ground" if "off_forest_ways" in way else "")
             + (", and the same way back" if loop else "")
         )
-    roads, gaps = _roads_beside(park.network, Point(spot))
-    road = _road(park.network, roads[np.argmin(gaps)])
-    return f"{gaps.min():.0f} m from a {road}; the nearest {kind} is {name}, {gap:.0f} m away, both in a straight line"
+    roads, gaps = _roads_beside(net, here)
+    road, straight = roads[np.argmin(gaps)], float(gaps.min())
+    wet = park.beyond_a_river(*shapely.get_coordinates(shapely.shortest_line(here, net.lines[road])))
+    node = int(np.argmin(np.hypot(*(net.nodes - spot).T)))
+    beside = float(np.hypot(*(net.nodes[node] - spot)))
+    far, leaves = (v[node] for v in park.from_road)
+    stop = f"the nearest {stop.kind} is {stop.name}, {gap:.0f} m away"
+    # A straight line says little where a river lies between, or where the ways lead round something else.
+    if wet or straight > 50 and far + beside > straight + 100:
+        if np.isfinite(far) and beside <= 60 and not park.beyond_a_river(spot, net.nodes[node]):
+            road = min(roads[(net.ends[roads] == leaves).any(1)], key=lambda e: net.way[e])
+            words = f"{far + beside:.0f} m on foot from a {_road(net, road)}, by the ways on the map"
+            return f"{words}; {stop} in a straight line"
+        if wet:
+            words = f"{straight:.0f} m from a {_road(net, road)} in a straight line, but beyond a river, and no way leads there"
+            return f"{words}; {stop} in a straight line"
+    return f"{straight:.0f} m from a {_road(net, road)}; {stop}, both in a straight line"
 
 
 def _beside(park: Park, line: LineString) -> tuple[list[dict], list[dict]]:

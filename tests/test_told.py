@@ -74,8 +74,8 @@ def land(ways, **more):
         zones=[parks.Zone(n, when, words, shape) for n, when, words, shape in more.get("zones", [])],
         places=[parks.Place(n, kind, what, EAST + x, NORTH + y) for n, kind, what, x, y in more.get("places", PLACES)],
         network=net, woods=woods, walks=parks.Shapes(np.array([s for s, _ in walks], dtype=object), [v for _, v in walks]),
-        **{k: shapes(k) for k in ("yards", "wetlands", "streams", "crossings", "barriers", "water", "fields")},
-        parcels=shapes("parcels", ("state", "0")),
+        **{k: shapes(k) for k in ("yards", "wetlands", "crossings", "barriers", "water", "fields")},
+        parcels=shapes("parcels", ("state", "0")), streams=shapes("streams", ("ditch", 1)),
     )  # fmt: skip
 
 
@@ -638,3 +638,102 @@ def test_the_number_of_a_meridian_stands_at_its_line(walk, white):
     lines = np.flatnonzero((picture[12] == 90).all(-1))
     numbers = [at[0] for at, words in white if re.fullmatch(r"2\d\.\d{3}", words)]
     assert len(numbers) > 3 and all(np.abs(lines - u).min() <= 5 for u in numbers)
+
+
+# ------------------------------------------------------------------------------------------------ a river before the start
+
+RIVER = (LineString(here((-2000, -75), (3000, -75))), ("river", 2))  # narrow on the map, but a river
+SQUARE = [(0, 0), (1000, 0), (1000, 800), (0, 800), (0, 0)]
+
+
+def by_a_river(*more, **facts):
+    """A loop with a gravel road 150 m south of it, beyond a river, and another one 600 m north of its far corner."""
+    ways = [
+        ("path", "", SQUARE, {}),
+        ("gravel road", "Kauge tee", [(-500, -150), (1500, -150)], {}), ("public road", "Suur tee", [(-500, -150), (-500, -650)], {}),
+        ("path", "", [(1000, 800), (1000, 1400)], {}),
+        ("gravel road", "Kuiv tee", [(1000, 1400), (1500, 1400)], {}), ("public road", "Suur tee", [(1500, 1400), (1500, 1900)], {}),
+        *more,
+    ]  # fmt: skip
+    return land(ways, **{"streams": [RIVER], **facts})
+
+
+def begins(park):
+    """Where the program lets the loop begin that is given from its south side on."""
+    net = park.network
+    at = lambda x, y: int(np.argmin(np.hypot(*(net.nodes - (EAST + x, NORTH + y)).T)))  # noqa: E731
+    some = [at(x, 0) for x in range(500, 1000, 100)] + [at(1000, y) for y in range(0, 800, 100)]
+    some += (
+        [at(x, 800) for x in range(1000, 0, -100)]
+        + [at(0, y) for y in range(800, 0, -100)]
+        + [at(x, 0) for x in range(0, 501, 100)]
+    )
+    nodes = routes.begun(park, some)
+    assert nodes[0] == nodes[-1] and set(nodes) == set(some) and len(nodes) == len(some)
+    return tuple((net.nodes[nodes[0]] - (EAST, NORTH)).round().astype(int).tolist())
+
+
+def test_a_loop_begins_where_one_gets_with_dry_feet():
+    """Not where a road is near in a straight line, with a river between. A bridge makes that road the nearest one again; a way through the
+    river does not, nor one through a fen, nor land without a way."""
+    assert begins(by_a_river()) == (1000, 800)
+    south = [(300, 0), (300, -150)]
+    assert begins(by_a_river(("path", "", south, {}))) == (300, 0), "over a bridge"
+    for kind, facts in (
+        ("path", {"ford": 8}),
+        ("path", {"ford": 4}),
+        ("forest ride", {"fen": 30.0}),
+        ("no path", {}),
+        ("river bank", {}),
+    ):
+        assert begins(by_a_river((kind, "", south, facts))) == (1000, 800), (kind, facts)
+    alone = land(
+        [
+            ("path", "", SQUARE, {}),
+            ("gravel road", "", [(-90, -50), (1090, -50)], {}),
+            ("public road", "", [(1090, -50), (1090, -950)], {}),
+        ]
+    )
+    assert not np.isfinite(alone.from_road[0]).all() and begins(alone)[1] == 0, (
+        "where no way leads to it, beside the nearest road"
+    )
+
+
+def test_the_way_to_the_start_in_words():
+    """In a straight line only where nothing lies between; else on foot, by the ways of the map. Nobody is at a stop beyond a river."""
+    stops = [("Kuiv", "bus stop", "bus stop", 1500, 1000), ("Kauge", "bus stop", "bus stop", 500, -95)]
+    park = by_a_river(places=stops)
+    told = lambda x, y, here=park: checks._arrive(here, (EAST + x, NORTH + y), None)  # noqa: E731
+    assert (
+        told(1000, 800)
+        == "600 m from a gravel road Kuiv tee; the nearest bus stop is Kuiv, 539 m away, both in a straight line"
+    )
+    way = "1900 m on foot from a gravel road Kuiv tee, by the ways on the map"
+    assert told(500, 0) == f"{way}; the nearest bus stop is Kauge, 95 m away in a straight line"
+    assert told(500, 0, by_a_river(places=stops, streams=[])) == "at bus stop Kauge", "with no river"
+    detour = by_a_river(("path", "", [(500, 800), (500, 900), (900, 900), (900, 1300), (1000, 1300)], {}))
+    assert told(500, 900, detour).startswith("1000 m on foot from a gravel road Kuiv tee"), "no river, but a way round"
+    shut = by_a_river(("gravel road", "Metsa tee", [(0, 840), (0, 1000)], {}), places=stops)
+    assert told(0, 800, shut).startswith("40 m from a gravel road Metsa tee"), (
+        "right at a road, though no car gets there"
+    )
+    cut = land(
+        [("path", "", SQUARE, {}), ("gravel road", "Kauge tee", [(-500, -150), (1500, -150)], {})],
+        streams=[RIVER],
+        places=stops,
+    )
+    assert told(500, 0, cut).startswith(
+        "150 m from a gravel road Kauge tee in a straight line, but beyond a river, and no way leads there"
+    )
+
+
+def test_no_route_goes_through_a_river():
+    """Not even between two points that were asked for. Then it goes round by a bridge, or the answer says what is in the way."""
+    ends = [
+        parks.Place(name, "point", "", EAST + x, NORTH + y) for name, x, y in (("here", 300, 0), ("there", 300, -400))
+    ]
+    south = [("path", "", [(300, 0), (300, -150)], {"ford": 8}), ("path", "", [(300, -150), (300, -400)], {})]
+    with pytest.raises(routes.NoRoute, match="The nearest open way is 400 m from there.*no river cuts off"):
+        routes.plot(by_a_river(*south), ends)
+    route, _ = routes.plot(by_a_river(*south, ("path", "", [(1000, 0), (1000, -150)], {})), ends)
+    assert route.line.length == pytest.approx(700 + 150 + 700 + 250), "round by the bridge"

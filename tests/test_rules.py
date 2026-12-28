@@ -381,7 +381,10 @@ WAYS = [  # what a way is like, and whether a route may use it: through points t
     ({"way": "no path"}, "yes no yes no yes"),
     ({"way": "forest ride", "linked": True}, "yes yes yes no yes"),  # the map breaks it off there
     ({"way": "forest ride", "linked": True, "walked": "2025-05-01"}, "yes yes yes yes yes"),
-    ({"ford": 4, "fords": (10.0,)}, "yes no no no no"),  # a river with no bridge
+    (
+        {"ford": 4, "fords": (10.0,)},
+        "no no no no no",
+    ),  # a river with no bridge, also between two points that were asked for
     ({"way": "forest ride", "fen": 6.0}, "yes no no no no"),  # through a fen with no road or path
     ({"way": "forest ride", "fen": 5.0}, "yes yes yes yes yes"),  # it only touches one
     ({"way": "ridge", "fen": 6.0}, "yes no no no no"),

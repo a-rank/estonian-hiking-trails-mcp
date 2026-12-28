@@ -375,7 +375,7 @@ def test_water_and_bridges(made):
         (1600, 900): 0,  # in a pipe
         (1700, 900): 8,  # the river
         (1700, 1250): 0,  # a bridge
-        (1700, 1000): 2,  # where the owner has got over; the check still says that no map has a bridge
+        (1700, 1000): 8,  # also where the owner has got over: that may have been at low water
         (1130, 1330): 8,  # through a pond
         (1110, 1345): 8,  # though the official map has a path there
         (730, 630): 8,  # through a quagmire
@@ -612,7 +612,7 @@ def test_what_the_ways_cost(made):
         assert price(x, y, kind) == pytest.approx(metre, rel=0.01), kind
     more = lambda x, y, metre: float(net.cost[e := made.at(x, y)] - metre * net.length[e])  # noqa: E731
     assert more(1420, 900, 1.1) == pytest.approx(80) and more(1520, 500, 4.5) == pytest.approx(8), "through a yard"
-    assert more(1200, 900, 1.1) == pytest.approx(300) and more(1700, 900, 1.1) == pytest.approx(2000), "over water"
+    assert more(1200, 900, 1.1) == pytest.approx(300), "over a ditch with no bridge"
 
 
 def test_another_network_needs_another_number(made):
@@ -640,7 +640,7 @@ def test_another_network_needs_another_number(made):
 
 
 NUMBERS = {
-    "FORMAT": 36,
+    "FORMAT": 37,
     "path": 5330,
     "earth road": 2510,
     "own track": 733,
@@ -672,7 +672,7 @@ NUMBERS = {
     "bare": 461,
     "field": 335,
     "forest": 34605,
-    "ford": 5216,
+    "ford": 5348,
     "known": 1865,
     "hard": 195,
     "gap": 1752,
@@ -693,7 +693,7 @@ NUMBERS = {
     "soaked": 100,
     "sure": 23016,
     "loud": 6303,
-    "cost": 20282215,
+    "cost": 19225093,
     "parcels": 3,
     "yards": 6,
     "wetlands": 6,
