@@ -1510,7 +1510,7 @@ def test_the_way_there_goes_through_the_same_check(monkeypatch):
     here.yards = park.Shapes(np.array([at(-200, -50, -180, 50)], dtype=object), [""])
     here.parcels = here.wetlands = here.barriers = empty
     here.walks = park.Shapes(np.array([], dtype=object), [])
-    here.woods = SimpleNamespace(share=lambda lines: np.ones(len(lines)))
+    here.woods = park.Woods(np.full((1200, 150), 255, np.uint8), x - 6000, y + 6000)
     here.covered, here.date, here.complete = at(-5000, -5000, 5000, 5000), "2026-12-22", True
     here.beyond_a_river = lambda a, b: False
     net.nodes, here.from_road = (

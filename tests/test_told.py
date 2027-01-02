@@ -193,7 +193,7 @@ def test_everything_that_a_walk_meets_is_told(walk):
         "km 1.55: the edge of Hara soo is 10 m away, closed off the road 1 Feb to 31 Aug; stay on the way",
     ]
     known = {
-        "km": 2.0, "loop": False, "crosses_itself": "no", "walking_hours": 0.5, "climb_m": 16, "lowest_m": 10, "highest_m": 26,
+        "km": 2.0, "loop": False, "crosses_itself": "no", "walking_hours": 0.7, "climb_m": 16, "lowest_m": 10, "highest_m": 26,
         "km_off_forest_ways": 0.46, "km_unconfirmed": 0.32, "along_ridges": 0.14, "on_marked_trails": 0.25, "walked_before": 0.1,
         "walked_twice": 0, "forest": 1.0, "private_parcels": 2, "land_km": {"private": 1.0, "state": 1.0},
         "streams": "3 crossed, 2 of them with no bridge or culvert mapped", "date": "2027-05-01", "data_date": "2026-12-22",
@@ -206,6 +206,44 @@ def test_everything_that_a_walk_meets_is_told(walk):
     assert {k: full[k] for k in known} == known
     seen = [(s["name"], s["km"], s["metres_away"], s["at"]) for s in full["sights"] + full["camp_sites_within_500_m"]]
     assert seen == [("Suur kivi", 0.8, 50, spot(800, 50)), ("Metsaonn", 1.2, 300, spot(1200, 300))]
+
+
+LEVEL = lambda x, y: np.full(np.shape(x), 10.0)  # noqa: E731
+ROAD = ("gravel road", "", [(0, -2000), (100, -2000)], {})  # the nearest one is told with every start
+
+
+@pytest.mark.parametrize(
+    "kind, km_in_an_hour",
+    [
+        ("path", 3.7), ("earth road", 4.3), ("forest ride", 3.2), ("gravel road", 4.5), ("paved road", 4.5), ("main road", 4.5),
+        ("power line", 3.2), ("beach", 3), ("shore", 3), ("ridge", 2), ("river bank", 2), ("ditch bank", 2), ("no path", 2), ("own track", 2),
+        (None, 2),
+    ],
+)  # fmt: skip
+def test_the_time_goes_by_the_ground(monkeypatch, kind, km_in_an_hour):
+    """Two hours of level way on each kind of ground in the forest; where no map has a way, one climbs over fallen trees."""
+    monkeypatch.setattr(parks, "heights", LEVEL)
+    far = 2000 * km_in_an_hour
+    park = land([ROAD, ("path", "", [(0, 900), (far, 900)], {}), *([(kind, "", [(0, 0), (far, 0)], {})] if kind else [])])
+    route = routes.Route("x-2h-00000", "A walk", ["x"], LineString(here((0, 0), (far, 0))))
+    assert checks.check(park, route, None)["walking_hours"] == 2
+
+
+def test_with_no_way_the_land_makes_the_time(monkeypatch):
+    """Over open land one is faster than among trees, but not through an open bog. On a path it makes no difference; and each
+    stretch counts for itself, as does the climb."""
+    monkeypatch.setattr(parks, "heights", LEVEL)
+    trees = land([ROAD, ("path", "", [(0, 900), (3700, 900)], {})], wetlands=[(area(-9, -50, 6009, 50), RAISED)])
+    bare = routes.replace(trees, woods=parks.Woods(np.zeros((1200, 150), np.uint8), EAST - 6000, NORTH + 6000))
+
+    def hours(park, *points):
+        return checks.check(park, routes.Route("x-1", "A walk", ["x"], LineString(here(*points))), None)["walking_hours"]
+
+    beside, through, on_the_path = [(0, 300), (6000, 300)], [(0, 0), (6000, 0)], [(0, 900), (3700, 900)]
+    assert [hours(park, *way) for way in (beside, through, on_the_path) for park in (trees, bare)] == [3, 2, 3, 3, 1, 1]
+    assert hours(trees, (0, 900), (3700, 900), (5700, 900)) == 2, "an hour on the path, and another one from its end on"
+    monkeypatch.setattr(parks, "heights", lambda x, y: (np.asarray(x) - EAST) / 20)
+    assert hours(trees, *on_the_path) == 1.3, "185 m up take 18 minutes more"
 
 
 def test_every_kind_of_land_without_a_path_is_told_and_drawn():

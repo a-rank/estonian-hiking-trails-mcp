@@ -25,6 +25,13 @@ from .routes import SAME_DITCH, NoRoute, Route, meets_itself, walked_again, with
 
 SOFT_NAMES = tuple(w for w, soft in zip(WAY_NAMES, parks.SOFT) if soft)
 STEP = 10  # metres between the points where the ground is looked up
+# How fast one walks, in km/h and with short stops, measured on 190 km of recorded walks. With no way on a map the land counts: among trees
+# and in bogs it was 2.4 on the whole, but 2 and less along ridges, where trees lie fallen. The slower one is taken: better back too early
+# than in the dark.
+PACE = {"path": 3.7, "earth road": 4.3, "forest ride": 3.2, "power line": 3.2, "beach": 3.0, "shore": 3.0}
+PACE |= {w: 4.5 for w in WAY_NAMES if w not in SOFT_NAMES}
+ROUGH, OPEN = 2.0, 3.0  # with no way: among trees and in bogs, and over open land
+UP = 600  # metres of climb that take an hour more
 NOT_IN_DATA = (
     "Fences, private-road, no-entry and no-parking signs, fallen trees, fresh logging, and how wet the ground is on "
     "the day. Nobody has tried out this route as a whole: it is put together from maps, and from the owner's own tracks "
@@ -139,6 +146,15 @@ def drawn(park: Park, line: LineString) -> list[str]:
     """What the line runs on, as a map shows it: "hard" for asphalt and gravel, "" where no way is mapped."""
     net = park.network
     return ["" if e < 0 else "hard" if net.surfaced[e] else WAY_NAMES[net.way[e]] for e in ground(park, line)[1]]
+
+
+def hours(park: Park, line: LineString, points: np.ndarray, edges: np.ndarray, up: float) -> float:
+    """How long the walk takes, with short stops: the ground under each point has its pace, and `up` are the metres of climb."""
+    rough = park.woods.at(*shapely.get_coordinates(points).T)
+    rough[park.wetlands.index.query(points, predicate="intersects")[0]] = True
+    ways = [WAY_NAMES[park.network.way[e]] if e >= 0 else None for e in edges]
+    pace = np.array([PACE.get(way, ROUGH if slow else OPEN) for way, slow in zip(ways, rough)])
+    return line.length / 1000 * float(np.mean(1 / pace)) + up / UP
 
 
 def climb(line: LineString) -> dict:
@@ -506,7 +522,7 @@ def check(park: Park, route: Route, day: dt.date | None) -> dict:
         "crosses_itself": _own_path(line),
         "major_asphalt_roads_crossed": major or "none",
         "other_roads_crossed": others or "none",
-        "walking_hours": round(length / 4500 + height["climb_m"] / 600, 1),
+        "walking_hours": round(hours(park, line, points, edges, height["climb_m"]), 1),
         **({"parking": stands} if stands else {}),
         "start": coords.text(*line.coords[0]),
         "start_place": _arrive(park, line.coords[0], route.access, bool(stands), route.is_loop),

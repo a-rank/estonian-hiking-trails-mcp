@@ -318,9 +318,10 @@ def check_route(
     date: Day = "",
 ) -> dict:
     """Check a route for a date before you recommend it: closed zones, the ground, every stretch off the forest ways,
-    climb, land owners, yards, fields, streams with no bridge, bogs, sights and camp sites, and a list of what to look at
-    on site; the way from a stop or the car to its start has the same check of its own. Also checks a GPX file from
-    elsewhere. Give the user the lists and what is not in the data."""
+    climb, walking_hours (with short stops; where there is no path it takes twice as long), land owners, yards, fields,
+    streams with no bridge, bogs, sights and camp sites, and a list of what to look at on site; the way from a stop or
+    the car to its start has the same check of its own. Also checks a GPX file from elsewhere. Give the user the lists
+    and what is not in the data."""
     park = parks.load()
     made = checks.from_gpx(route) if route.lower().endswith(".gpx") else routes.read(route.strip())
     return checks.check(park, made, _day(date))
